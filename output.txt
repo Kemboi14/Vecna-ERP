@@ -1,0 +1,5 @@
+ProductResource/
+SubscriptionPlanResource/
+SubscriptionPlanResource.php
+TenantResource/
+TenantResource.php
