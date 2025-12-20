@@ -21,3 +21,23 @@ yarn-error.log
 /.nova
 /.vscode
 /.zed
+
+# Tenant databases
+/database/tenant*
+
+# Test databases
+/database/testing.sqlite
+
+# Log files
+*.log
+
+# Temporary files
+*.txt
+!robots.txt
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Cache
+*.cache

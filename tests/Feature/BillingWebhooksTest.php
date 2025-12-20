@@ -60,16 +60,20 @@ class BillingWebhooksTest extends TestCase
     /** @test */
     public function mpesa_webhook_accepts_valid_payload_and_updates_tenant()
     {
-        $tenant = \Modules\Core\Models\Tenant::create([
-            'id' => 'demo-tenant',
+        // Create tenant using direct DB insert to avoid tenancy hooks
+        \DB::table('tenants')->insert([
+            'id' => 'demo-tenant-mpesa',
             'name' => 'Demo',
             'subscription_status' => 'past_due',
+            'data' => json_encode([]),
+            'created_at' => now(),
+            'updated_at' => now(),
         ]);
 
         $payload = [
             'ResultCode' => 0,
             'TransactionID' => 'TX123',
-            'MerchantRequestID' => 'demo-tenant',
+            'MerchantRequestID' => 'demo-tenant-mpesa',
         ];
 
         $response = $this->post('/webhooks/mpesa', $payload);
@@ -77,7 +81,7 @@ class BillingWebhooksTest extends TestCase
         $response->assertOk();
         $response->assertJson(['ResultCode' => 0, 'ResultDesc' => 'Accepted']);
 
-        $tenant->refresh();
+        $tenant = \DB::table('tenants')->where('id', 'demo-tenant-mpesa')->first();
         $this->assertEquals('active', $tenant->subscription_status);
         $this->assertNull($tenant->grace_ends_at);
     }

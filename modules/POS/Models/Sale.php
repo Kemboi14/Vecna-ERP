@@ -10,9 +10,15 @@ use Modules\Inventory\Models\Location;
 
 use App\Traits\BranchAware;
 
+
 class Sale extends Model
 {
-    use BranchAware;
+    use BranchAware, \Illuminate\Database\Eloquent\Factories\HasFactory;
+
+    protected static function newFactory()
+    {
+        return \Database\Factories\Modules\POS\SaleFactory::new();
+    }
 
     protected $fillable = [
         'invoice_no',
@@ -32,6 +38,11 @@ class Sale extends Model
     public function location(): BelongsTo
     {
         return $this->belongsTo(Location::class);
+    }
+
+    public function customer(): BelongsTo
+    {
+        return $this->belongsTo(\Modules\CRM\Models\Customer::class);
     }
 
     public function user(): BelongsTo

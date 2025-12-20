@@ -25,6 +25,7 @@ class AppPanelProvider extends PanelProvider
         return $panel
             ->id('app')
             ->path('app')
+            ->login()
             ->colors([
                 'primary' => Color::Amber,
             ])
@@ -58,7 +59,7 @@ class AppPanelProvider extends PanelProvider
                 SubstituteBindings::class,
                 DisableBladeIconComponents::class,
                 DispatchServingFilamentEvent::class,
-                // Disable tenancy middleware for localhost development
+                // Disable tenancy middleware for local development
                 // \Stancl\Tenancy\Middleware\InitializeTenancyByDomain::class,
                 // \Stancl\Tenancy\Middleware\PreventAccessFromCentralDomains::class,
                 // Temporarily disable subscription middleware for development

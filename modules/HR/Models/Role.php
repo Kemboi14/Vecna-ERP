@@ -15,6 +15,7 @@ class Role extends Model
         'name',
         'code',
         'description',
+        'guard_name',
         'responsibilities',
         'grade_level',
         'minimum_salary',

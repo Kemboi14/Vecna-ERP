@@ -46,6 +46,11 @@ class PurchaseOrder extends Model
         'tenant_id',
     ];
 
+    protected static function newFactory()
+    {
+        return \Database\Factories\PurchaseOrderFactory::new();
+    }
+
     public function supplier(): BelongsTo
     {
         return $this->belongsTo(Supplier::class);

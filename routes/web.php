@@ -6,6 +6,7 @@ use App\Http\Controllers\Auth\AuthenticatedSessionController;
 use App\Http\Controllers\Auth\RegisteredUserController;
 use App\Http\Controllers\DashboardController;
 use App\Http\Controllers\TenantSelectionController;
+use App\Http\Controllers\WebhookController;
 
 // Landing page routes
 Route::get('/', [LandingPageController::class, 'index']);
@@ -31,3 +32,7 @@ Route::get('/dashboard', [DashboardController::class, 'index'])->name('dashboard
 
 // Tenant selection route
 Route::get('/select-tenant', [TenantSelectionController::class, 'index'])->name('tenant.selection');
+
+// Webhook routes for billing tests
+Route::post('/webhooks/stripe', [WebhookController::class, 'stripe']);
+Route::post('/webhooks/mpesa', [WebhookController::class, 'mpesa']);

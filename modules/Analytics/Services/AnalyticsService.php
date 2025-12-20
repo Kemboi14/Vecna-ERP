@@ -12,6 +12,30 @@ use Modules\Inventory\Models\Stock;
 
 class AnalyticsService
 {
+    /**
+     * Get the appropriate database connection for analytics data.
+     * In testing, use the default connection. In production, use central.
+     */
+    protected function getConnection(): string
+    {
+        return app()->environment('testing') ? config('database.default') : 'central';
+    }
+
+    public function storeMetric(array $data): void
+    {
+        // Use appropriate database connection for analytics data warehouse
+        DB::connection($this->getConnection())->table('analytics_data_warehouse')->insert([
+            'entity_type' => $data['entity_type'] ?? 'system',
+            'entity_id' => $data['entity_id'] ?? 0,
+            'metric_name' => $data['metric_name'] ?? '',
+            'metric_value' => $data['value'] ?? 0,
+            'dimensions' => isset($data['dimensions']) ? json_encode($data['dimensions']) : json_encode([]),
+            'period_type' => $data['period'] ?? 'daily',
+            'period_date' => $data['date'] ?? now()->toDateString(),
+            'calculated_at' => now(),
+            'tenant_id' => tenant()?->id,
+        ]);
+    }
     public function calculateMetric(string $metricName, Carbon $startDate, Carbon $endDate, array $filters = []): array
     {
         return match($metricName) {
@@ -33,7 +57,8 @@ class AnalyticsService
     {
         $periodDate = $periodDate ?: now();
         
-        DB::table('analytics_data_warehouse')->insert([
+        // Use appropriate database connection for analytics data warehouse
+        DB::connection($this->getConnection())->table('analytics_data_warehouse')->insert([
             'entity_type' => $entityType,
             'entity_id' => $entityId,
             'metric_name' => $metricName,
@@ -48,9 +73,15 @@ class AnalyticsService
 
     public function getMetricData(string $metricName, Carbon $startDate, Carbon $endDate, array $dimensions = []): \Illuminate\Support\Collection
     {
-        $query = DB::table('analytics_data_warehouse')
+        // Use appropriate database connection for analytics data warehouse
+        $query = DB::connection($this->getConnection())->table('analytics_data_warehouse')
             ->where('metric_name', $metricName)
             ->whereBetween('period_date', [$startDate->toDateString(), $endDate->toDateString()]);
+
+        // Enforce tenant isolation
+        if (tenant()) {
+            $query->where('tenant_id', tenant()->id);
+        }
 
         if (!empty($dimensions)) {
             foreach ($dimensions as $key => $value) {

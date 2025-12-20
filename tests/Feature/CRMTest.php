@@ -19,16 +19,9 @@ class CRMTest extends TestCase
         parent::setUp();
         $this->crmService = app(CRMService::class);
         
-        // Create a test tenant for multi-tenant functionality
-        $this->tenant = \App\Models\Tenant::factory()->create();
-        tenant()->forget(); // Clear any cached tenant
-        
         // Create a test user for foreign key constraints
         $this->user = \App\Models\User::factory()->create();
         $this->actingAs($this->user);
-        
-        // Set the tenant context
-        tenancy()->initialize($this->tenant);
     }
 
     public function test_can_create_customer()
@@ -72,7 +65,7 @@ class CRMTest extends TestCase
             'company_name' => 'Supplier Ltd',
             'contact_person' => 'Supplier Contact',
             'email' => 'info@supplier.com',
-            'supplier_type' => 'goods',
+            'supplier_type' => 'distributor',
         ];
 
         $supplier = $this->crmService->createSupplier($supplierData);
@@ -87,6 +80,8 @@ class CRMTest extends TestCase
         $supplier = Supplier::create([
             'company_name' => 'Test Supplier',
             'supplier_code' => 'SUP00001',
+            'status' => 'active',
+            'created_by' => $this->user->id,
         ]);
 
         $purchaseOrderData = [
@@ -103,8 +98,8 @@ class CRMTest extends TestCase
 
     public function test_customer_model_scopes()
     {
-        Customer::create(['company_name' => 'Active Customer', 'status' => 'active']);
-        Customer::create(['company_name' => 'Inactive Customer', 'status' => 'inactive']);
+        Customer::create(['customer_code' => 'CUST-001', 'company_name' => 'Active Customer', 'status' => 'active', 'created_by' => $this->user->id]);
+        Customer::create(['customer_code' => 'CUST-002', 'company_name' => 'Inactive Customer', 'status' => 'inactive', 'created_by' => $this->user->id]);
 
         $activeCustomers = Customer::active()->get();
         $this->assertEquals(1, $activeCustomers->count());
@@ -114,10 +109,13 @@ class CRMTest extends TestCase
     public function test_lead_scoring()
     {
         $lead = Lead::create([
-            'first_name' => 'Qualified Lead',
+            'lead_number' => 'LEAD-001',
+            'first_name' => 'Qualified',
+            'last_name' => 'Lead',
             'source' => 'referral',
             'estimated_value' => 500000,
             'status' => 'qualified',
+            'created_by' => $this->user->id,
         ]);
 
         $score = $lead->calculateLeadScore();
@@ -129,9 +127,11 @@ class CRMTest extends TestCase
     public function test_supplier_scoring()
     {
         $supplier = Supplier::create([
+            'supplier_code' => 'SUP-001',
             'company_name' => 'Top Supplier',
             'status' => 'active',
             'rating' => 4.5,
+            'created_by' => $this->user->id,
         ]);
 
         $score = $supplier->calculateSupplierScore();

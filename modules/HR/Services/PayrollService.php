@@ -135,6 +135,7 @@ class PayrollService
             'helb_deduction' => $helbDeduction,
             'other_deductions' => 0,
             'total_deductions' => $totalDeductions,
+            'total' => $totalDeductions, // Backward compatibility
         ];
     }
 
@@ -260,7 +261,8 @@ class PayrollService
             $errors[] = 'Employee is required';
         }
 
-        if (empty($data['payroll_period_id'])) {
+        // Accept either payroll_period_id or period_start/period_end
+        if (empty($data['payroll_period_id']) && (empty($data['period_start']) || empty($data['period_end']))) {
             $errors[] = 'Payroll period is required';
         }
 

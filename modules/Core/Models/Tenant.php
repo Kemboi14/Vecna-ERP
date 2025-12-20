@@ -9,7 +9,7 @@ use Stancl\Tenancy\Database\Concerns\HasDomains;
 
 class Tenant extends BaseTenant implements TenantWithDatabase
 {
-    use HasDatabase, HasDomains;
+    use HasDatabase, HasDomains, \Illuminate\Database\Eloquent\Factories\HasFactory;
 
     protected $casts = [
         'is_active' => 'boolean',

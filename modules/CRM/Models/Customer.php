@@ -48,6 +48,11 @@ class Customer extends Model
         'tenant_id',
     ];
 
+    protected static function newFactory()
+    {
+        return \Database\Factories\CustomerFactory::new();
+    }
+
     public function assignedTo(): BelongsTo
     {
         return $this->belongsTo(\App\Models\User::class, 'assigned_to');

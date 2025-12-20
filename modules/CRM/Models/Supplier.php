@@ -46,6 +46,11 @@ class Supplier extends Model
         'tenant_id',
     ];
 
+    protected static function newFactory()
+    {
+        return \Database\Factories\SupplierFactory::new();
+    }
+
     public function createdBy()
     {
         return $this->belongsTo(\App\Models\User::class, 'created_by');

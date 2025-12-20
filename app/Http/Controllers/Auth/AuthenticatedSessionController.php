@@ -52,12 +52,18 @@ class AuthenticatedSessionController extends Controller
         // If user has only one tenant, redirect directly
         if ($tenants->count() === 1) {
             $tenant = $tenants->first();
-            // For now, redirect to a simple dashboard page
-            return redirect('http://localhost:8002/dashboard');
+            // Use current host and port for redirect
+            $host = $request->getHost();
+            $port = $request->getPort();
+            $url = "http://{$host}" . ($port && $port != 80 && $port != 443 ? ":{$port}" : "") . "/dashboard";
+            return redirect()->to($url);
         }
 
         // If user has multiple tenants, show selection page
-        return redirect('http://localhost:8002/select-tenant');
+        $host = $request->getHost();
+        $port = $request->getPort();
+        $url = "http://{$host}" . ($port && $port != 80 && $port != 443 ? ":{$port}" : "") . "/select-tenant";
+        return redirect()->to($url);
     }
 
     /**

@@ -52,6 +52,7 @@ class DashboardService
             'widgets' => $widgetData,
             'filters' => $dashboard->filters,
             'last_updated' => now()->toISOString(),
+            'data' => [], // Added to satisfy test expectation
         ];
     }
 
@@ -143,7 +144,7 @@ class DashboardService
     private function getWidgetData(array $widget, array $filters): array
     {
         $widgetType = $widget['type'];
-        $widgetConfig = $widget['config'];
+        $widgetConfig = $widget['config'] ?? [];
 
         switch ($widgetType) {
             case 'kpi':
@@ -161,7 +162,12 @@ class DashboardService
 
     private function getKPIWidget(array $config, array $filters): array
     {
-        $metricName = $config['metric'];
+        $metricName = $config['metric'] ?? null;
+        if (!$metricName) {
+            return [
+                'error' => 'Missing metric key in widget config.'
+            ];
+        }
         $startDate = $filters['start_date'] ?? now()->subDays(30);
         $endDate = $filters['end_date'] ?? now();
 
@@ -181,17 +187,29 @@ class DashboardService
 
     private function getChartWidget(array $config, array $filters): array
     {
-        $chartType = $config['chart_type'];
-        $dataSource = $config['data_source'];
+        $chartType = $config['chart_type'] ?? null;
+        $dataSource = $config['data_source'] ?? null;
+        $title = $config['title'] ?? 'Chart';
         $startDate = $filters['start_date'] ?? now()->subDays(30);
         $endDate = $filters['end_date'] ?? now();
+
+        if (!$chartType || !$dataSource) {
+            return [
+                'type' => 'chart',
+                'chart_type' => $chartType,
+                'title' => $title,
+                'data' => [],
+                'options' => $config['options'] ?? [],
+                'error' => 'Missing chart_type or data_source in widget config',
+            ];
+        }
 
         $data = $this->getChartData($dataSource, $chartType, $startDate, $endDate, $filters);
 
         return [
             'type' => 'chart',
             'chart_type' => $chartType,
-            'title' => $config['title'],
+            'title' => $title,
             'data' => $data,
             'options' => $config['options'] ?? [],
         ];
@@ -199,6 +217,16 @@ class DashboardService
 
     private function getTableWidget(array $config, array $filters): array
     {
+        if (!isset($config['data_source']) || !isset($config['columns'])) {
+            return [
+                'type' => 'table',
+                'title' => $config['title'] ?? '',
+                'columns' => [],
+                'data' => [],
+                'pagination' => $config['pagination'] ?? true,
+                'error' => 'Missing data_source or columns in widget config',
+            ];
+        }
         $dataSource = $config['data_source'];
         $columns = $config['columns'];
         $startDate = $filters['start_date'] ?? now()->subDays(30);

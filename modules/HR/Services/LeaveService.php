@@ -172,7 +172,7 @@ class LeaveService
 
         // Check if employee has sufficient leave balance
         $balance = $this->getEmployeeLeaveBalance($employee);
-        $leaveTypeBalance = $balance[$leaveType->code]['available'] ?? 0;
+        $leaveTypeBalance = isset($balance[$leaveType->code]) ? $balance[$leaveType->code]['available'] : $leaveType->days_allowed_per_year;
 
         $daysRequested = $this->calculateLeaveDays($data['start_date'], $data['end_date']);
 
@@ -205,7 +205,8 @@ class LeaveService
         $start = Carbon::parse($startDate);
         $end = Carbon::parse($endDate);
         
-        return $start->diffInDays($end);
+        // Add 1 to include both start and end dates
+        return $start->diffInDays($end) + 1;
     }
 
     private function getLeaveTaken(Employee $employee, LeaveType $leaveType, Carbon $yearStart, Carbon $yearEnd): int

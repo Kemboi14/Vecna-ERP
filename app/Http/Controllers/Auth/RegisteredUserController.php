@@ -23,6 +23,13 @@ class RegisteredUserController extends Controller
     {
         try {
             $plans = SubscriptionPlan::where('is_active', true)->get();
+            
+            // Ensure subscription plans exist before allowing registration
+            if ($plans->isEmpty()) {
+                \Log::error('No active subscription plans found. Run: php artisan db:seed');
+                abort(500, 'Service unavailable. No subscription plans are currently active. Please contact support or run database seeders.');
+            }
+            
             $selectedPlan = $request->get('plan');
             
             return view('auth.register', [
@@ -95,8 +102,12 @@ class RegisteredUserController extends Controller
 
             Auth::login($user);
 
-            return redirect()->to("http://{$subdomain}.vecna.test/dashboard")
-                ->with('success', 'Welcome to Vecna ERP! Your account has been created successfully.');
+                // Use current host and port for redirect
+                $host = $request->getHost();
+                $port = $request->getPort();
+                $url = "http://{$host}" . ($port && $port != 80 && $port != 443 ? ":{$port}" : "") . "/dashboard";
+                return redirect()->to($url)
+                    ->with('success', 'Welcome to Vecna ERP! Your account has been created successfully.');
 
         } catch (\Exception $e) {
             DB::rollBack();

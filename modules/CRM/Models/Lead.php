@@ -44,6 +44,11 @@ class Lead extends Model
         'tenant_id',
     ];
 
+    protected static function newFactory()
+    {
+        return \Database\Factories\LeadFactory::new();
+    }
+
     public function customer(): BelongsTo
     {
         return $this->belongsTo(Customer::class);
