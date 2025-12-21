@@ -25,6 +25,7 @@ class Customer extends Model
         'country',
         'industry',
         'customer_type',
+        'customer_category',
         'status',
         'credit_limit',
         'last_contact_date',
@@ -34,6 +35,24 @@ class Customer extends Model
         'assigned_to',
         'created_by',
         'tenant_id',
+        // Loyalty fields
+        'loyalty_points',
+        'lifetime_points',
+        'loyalty_tier',
+        'tier_discount_percentage',
+        'tier_achieved_at',
+        'last_points_earned_at',
+        // Subscription fields
+        'subscription_plan',
+        'subscription_status',
+        'subscription_amount',
+        'subscription_frequency',
+        'subscription_start_date',
+        'subscription_end_date',
+        'next_payment_due',
+        'payment_grace_days',
+        'suspended_at',
+        'suspension_reason',
     ];
 
     protected $casts = [
@@ -41,6 +60,16 @@ class Customer extends Model
         'last_contact_date' => 'date',
         'social_media' => 'array',
         'custom_fields' => 'array',
+        'loyalty_points' => 'decimal:2',
+        'lifetime_points' => 'decimal:2',
+        'tier_discount_percentage' => 'decimal:2',
+        'tier_achieved_at' => 'datetime',
+        'last_points_earned_at' => 'datetime',
+        'subscription_amount' => 'decimal:2',
+        'subscription_start_date' => 'date',
+        'subscription_end_date' => 'date',
+        'next_payment_due' => 'date',
+        'suspended_at' => 'datetime',
     ];
 
     protected $hidden = [
@@ -76,6 +105,16 @@ class Customer extends Model
     public function purchaseOrders(): HasMany
     {
         return $this->hasMany(PurchaseOrder::class);
+    }
+
+    public function loyaltyTransactions(): HasMany
+    {
+        return $this->hasMany(LoyaltyPointsTransaction::class);
+    }
+
+    public function subscriptionPayments(): HasMany
+    {
+        return $this->hasMany(SubscriptionPayment::class);
     }
 
     public function scopeActive($query)
@@ -151,5 +190,50 @@ class Customer extends Model
         }
 
         return min(100, $score);
+    }
+
+    /**
+     * Check if customer is eligible for loyalty points
+     */
+    public function isLoyaltyEligible(): bool
+    {
+        return $this->customer_category === 'retail' && $this->status === 'active';
+    }
+
+    /**
+     * Check if customer has active subscription
+     */
+    public function hasActiveSubscription(): bool
+    {
+        return in_array($this->subscription_status, ['active', 'trial']);
+    }
+
+    /**
+     * Check if subscription is overdue
+     */
+    public function isSubscriptionOverdue(): bool
+    {
+        if (!$this->next_payment_due) {
+            return false;
+        }
+
+        $gracePeriodEnd = $this->next_payment_due->copy()->addDays($this->payment_grace_days);
+        return now()->isAfter($gracePeriodEnd) && $this->subscription_status === 'active';
+    }
+
+    /**
+     * Get loyalty tier display name
+     */
+    public function getLoyaltyTierNameAttribute(): string
+    {
+        return ucfirst($this->loyalty_tier ?? 'bronze');
+    }
+
+    /**
+     * Get subscription plan display name
+     */
+    public function getSubscriptionPlanNameAttribute(): string
+    {
+        return ucfirst($this->subscription_plan ?? 'none');
     }
 }

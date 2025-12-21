@@ -31,8 +31,19 @@ class Sale extends Model
         'payable_amount',
         'payment_status',
         'payment_method',
+        'sale_type',
+        'refund_for_sale_id',
+        'refund_reason',
+        'shift_id',
         'user_id',
         'notes',
+    ];
+
+    protected $casts = [
+        'total_amount' => 'decimal:2',
+        'discount_amount' => 'decimal:2',
+        'tax_amount' => 'decimal:2',
+        'payable_amount' => 'decimal:2',
     ];
 
     public function location(): BelongsTo
@@ -53,5 +64,35 @@ class Sale extends Model
     public function items(): HasMany
     {
         return $this->hasMany(SaleItem::class);
+    }
+
+    public function payments(): HasMany
+    {
+        return $this->hasMany(SalePayment::class);
+    }
+
+    public function shift(): BelongsTo
+    {
+        return $this->belongsTo(PosShift::class, 'shift_id');
+    }
+
+    public function refundForSale(): BelongsTo
+    {
+        return $this->belongsTo(Sale::class, 'refund_for_sale_id');
+    }
+
+    public function refunds(): HasMany
+    {
+        return $this->hasMany(Sale::class, 'refund_for_sale_id');
+    }
+
+    public function isRefund(): bool
+    {
+        return $this->sale_type === 'refund';
+    }
+
+    public function isPaid(): bool
+    {
+        return $this->payment_status === 'paid';
     }
 }

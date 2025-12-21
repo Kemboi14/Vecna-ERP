@@ -5,83 +5,116 @@ namespace App\Filament\Resources;
 use App\Filament\Resources\TenantResource\Pages;
 use App\Filament\Resources\TenantResource\RelationManagers;
 use Modules\Core\Models\Tenant;
+use App\Services\SaasBillingService;
 use Filament\Forms;
 use Filament\Forms\Form;
 use Filament\Resources\Resource;
 use Filament\Tables;
 use Filament\Tables\Table;
+use Filament\Infolists;
+use Filament\Infolists\Infolist;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\SoftDeletingScope;
 
 class TenantResource extends Resource
 {
-    protected static ?string $navigationIcon = 'heroicon-o-building-office-2';
+    protected static ?string $model = Tenant::class;
+
+    protected static ?string $navigationIcon = 'heroicon-o-building-storefront';
+
+    protected static ?string $navigationLabel = 'Business Customers';
+
+    protected static ?string $modelLabel = 'Business Customer';
+
+    protected static ?string $pluralModelLabel = 'Business Customers';
+
     protected static ?string $navigationGroup = 'SaaS Management';
+
+    protected static ?int $navigationSort = 1;
 
     public static function form(Form $form): Form
     {
         return $form
             ->schema([
-                Forms\Components\Section::make('Tenant Details')
+                Forms\Components\Section::make('Business Information')
                     ->schema([
-                        Forms\Components\TextInput::make('id')
+                        Forms\Components\TextInput::make('business_name')
                             ->required()
-                            ->disabled(fn($record) => $record !== null)
                             ->maxLength(255)
-                            ->helperText('This will be the subdomain prefix (e.g., "acme" for acme.vecna.test).'),
-                        Forms\Components\TextInput::make('name')
+                            ->label('Business Name'),
+                        
+                        Forms\Components\Select::make('business_type')
                             ->required()
-                            ->maxLength(255),
-                        Forms\Components\Select::make('plan_id')
-                            ->relationship('plan', 'name')
-                            ->required(),
-                        Forms\Components\Toggle::make('is_active')
-                            ->required()
-                            ->default(true),
-                    ])->columns(2),
-
-                Forms\Components\Section::make('Subscription')
-                    ->schema([
-                        Forms\Components\Select::make('subscription_status')
                             ->options([
-                                'trialing' => 'Trialing',
-                                'active' => 'Active',
-                                'past_due' => 'Past Due',
-                                'suspended' => 'Suspended',
-                                'canceled' => 'Canceled',
+                                'supermarket' => 'Supermarket',
+                                'pharmacy' => 'Pharmacy',
+                                'veterinary' => 'Veterinary Clinic',
+                                'wholesale' => 'Wholesale Distributor',
+                                'retail_store' => 'Retail Store',
+                                'hardware' => 'Hardware Store',
+                                'electronics' => 'Electronics Shop',
+                                'clothing' => 'Clothing Store',
+                                'restaurant' => 'Restaurant/Hotel',
+                                'other' => 'Other',
                             ])
-                            ->required()
-                            ->default('active'),
-                        Forms\Components\DateTimePicker::make('trial_ends_at'),
-                        Forms\Components\DateTimePicker::make('current_period_ends_at'),
-                        Forms\Components\DateTimePicker::make('grace_ends_at'),
-                        Forms\Components\DateTimePicker::make('suspended_at'),
-                    ])->columns(2)->visible(fn($record) => $record !== null),
+                            ->searchable()
+                            ->label('Business Type'),
+                        
+                        Forms\Components\TextInput::make('business_registration_number')
+                            ->maxLength(255)
+                            ->label('Business Registration Number'),
+                        
+                        Forms\Components\TextInput::make('kra_pin')
+                            ->label('KRA PIN')
+                            ->maxLength(11)
+                            ->placeholder('A000000000A'),
+                    ])
+                    ->columns(2),
 
-                Forms\Components\Section::make('Domain Configuration')
-                    ->schema([
-                        Forms\Components\TextInput::make('domain')
-                            ->required()
-                            ->unique('domains', 'domain')
-                            ->placeholder('tenant.vecna.test')
-                            ->helperText('The full domain name for this tenant.'),
-                    ])->visible(fn($record) => $record === null),
-
-                Forms\Components\Section::make('Tenant Owner')
+                Forms\Components\Section::make('Owner Information')
                     ->schema([
                         Forms\Components\TextInput::make('owner_name')
                             ->required()
-                            ->maxLength(255),
+                            ->maxLength(255)
+                            ->label('Owner Name'),
+                        
                         Forms\Components\TextInput::make('owner_email')
-                            ->required()
                             ->email()
-                            ->maxLength(255),
-                        Forms\Components\TextInput::make('owner_password')
+                            ->maxLength(255)
+                            ->label('Owner Email'),
+                        
+                        Forms\Components\TextInput::make('owner_phone')
+                            ->tel()
+                            ->maxLength(20)
+                            ->placeholder('0712345678')
+                            ->label('Owner Phone'),
+                    ])
+                    ->columns(3),
+
+                Forms\Components\Section::make('Subscription')
+                    ->schema([
+                        Forms\Components\Select::make('subscription_plan')
                             ->required()
-                            ->password()
-                            ->minLength(8)
-                            ->maxLength(255),
-                    ])->columns(2)->visible(fn($record) => $record === null),
+                            ->options([
+                                'trial' => 'Trial (14 days)',
+                                'bronze' => 'Bronze - KES 2,999/month',
+                                'silver' => 'Silver - KES 7,999/month',
+                                'gold' => 'Gold - KES 19,999/month',
+                            ])
+                            ->default('trial')
+                            ->label('Plan'),
+                        
+                        Forms\Components\Select::make('subscription_status')
+                            ->options([
+                                'trial' => 'Trial',
+                                'active' => 'Active',
+                                'suspended' => 'Suspended',
+                                'cancelled' => 'Cancelled',
+                            ])
+                            ->default('trial')
+                            ->label('Status'),
+                    ])
+                    ->columns(2),
             ]);
     }
 
@@ -89,74 +122,76 @@ class TenantResource extends Resource
     {
         return $table
             ->columns([
-                Tables\Columns\TextColumn::make('id')
+                Tables\Columns\TextColumn::make('business_name')
                     ->searchable()
-                    ->sortable(),
-                Tables\Columns\TextColumn::make('name')
-                    ->searchable(),
-                Tables\Columns\TextColumn::make('plan.name')
-                    ->sortable(),
-                Tables\Columns\TextColumn::make('subscription_status')
+                    ->sortable()
+                    ->label('Business Name'),
+                
+                Tables\Columns\TextColumn::make('business_type')
                     ->badge()
-                    ->color(fn (?string $state): string => match ($state) {
-                        'trialing' => 'gray',
-                        'active' => 'success',
-                        'past_due' => 'warning',
-                        'suspended', 'canceled' => 'danger',
+                    ->searchable()
+                    ->label('Type'),
+                
+                Tables\Columns\TextColumn::make('owner_name')
+                    ->searchable()
+                    ->label('Owner'),
+                
+                Tables\Columns\TextColumn::make('subscription_plan')
+                    ->badge()
+                    ->color(fn (string $state): string => match ($state) {
+                        'trial' => 'info',
+                        'bronze' => 'warning',
+                        'silver' => 'gray',
+                        'gold' => 'success',
                         default => 'gray',
                     })
-                    ->sortable(),
-                Tables\Columns\IconColumn::make('is_active')
-                    ->boolean(),
-                Tables\Columns\TextColumn::make('created_at')
-                    ->dateTime()
+                    ->label('Plan'),
+                
+                Tables\Columns\TextColumn::make('subscription_status')
+                    ->badge()
+                    ->color(fn (string $state): string => match ($state) {
+                        'trial' => 'info',
+                        'active' => 'success',
+                        'suspended' => 'danger',
+                        'cancelled' => 'gray',
+                        default => 'gray',
+                    })
+                    ->label('Status'),
+                
+                Tables\Columns\TextColumn::make('subscription_end_date')
+                    ->date()
                     ->sortable()
-                    ->toggleable(isToggledHiddenByDefault: true),
+                    ->label('Expires'),
             ])
             ->filters([
-                //
+                Tables\Filters\SelectFilter::make('subscription_plan')
+                    ->options([
+                        'trial' => 'Trial',
+                        'bronze' => 'Bronze',
+                        'silver' => 'Silver',
+                        'gold' => 'Gold',
+                    ]),
+                
+                Tables\Filters\SelectFilter::make('subscription_status')
+                    ->options([
+                        'trial' => 'Trial',
+                        'active' => 'Active',
+                        'suspended' => 'Suspended',
+                    ]),
             ])
             ->actions([
+                Tables\Actions\ViewAction::make(),
                 Tables\Actions\EditAction::make(),
-                Tables\Actions\ActionGroup::make([
-                    Tables\Actions\Action::make('mark_active')
-                        ->label('Mark Active')
-                        ->color('success')
-                        ->action(function (Tenant $record): void {
-                            $record->update([
-                                'subscription_status' => 'active',
-                                'grace_ends_at' => null,
-                                'suspended_at' => null,
-                            ]);
-                        }),
-                    Tables\Actions\Action::make('mark_past_due')
-                        ->label('Mark Past Due (7d grace)')
-                        ->color('warning')
-                        ->action(function (Tenant $record): void {
-                            $record->update([
-                                'subscription_status' => 'past_due',
-                                'grace_ends_at' => now()->addDays(7),
-                                'suspended_at' => null,
-                            ]);
-                        }),
-                    Tables\Actions\Action::make('mark_suspended')
-                        ->label('Mark Suspended')
-                        ->color('danger')
-                        ->action(function (Tenant $record): void {
-                            $record->update([
-                                'subscription_status' => 'suspended',
-                                'suspended_at' => now(),
-                            ]);
-                        }),
-                    Tables\Actions\Action::make('mark_canceled')
-                        ->label('Mark Canceled')
-                        ->color('danger')
-                        ->action(function (Tenant $record): void {
-                            $record->update([
-                                'subscription_status' => 'canceled',
-                            ]);
-                        }),
-                ])->label('Subscription'),
+                
+                Tables\Actions\Action::make('suspend')
+                    ->icon('heroicon-o-no-symbol')
+                    ->color('danger')
+                    ->requiresConfirmation()
+                    ->action(function (Tenant $record) {
+                        $service = app(SaasBillingService::class);
+                        $service->suspendTenant($record);
+                    })
+                    ->visible(fn (Tenant $record) => $record->subscription_status === 'active'),
             ])
             ->bulkActions([
                 Tables\Actions\BulkActionGroup::make([
@@ -177,6 +212,7 @@ class TenantResource extends Resource
         return [
             'index' => Pages\ListTenants::route('/'),
             'create' => Pages\CreateTenant::route('/create'),
+            'view' => Pages\ViewTenant::route('/{record}'),
             'edit' => Pages\EditTenant::route('/{record}/edit'),
         ];
     }

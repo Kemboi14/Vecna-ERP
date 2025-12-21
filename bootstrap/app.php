@@ -18,6 +18,9 @@ return Application::configure(basePath: dirname(__DIR__))
 
         $middleware->alias([
             'auth.rate-limit' => \App\Http\Middleware\RateLimitAuth::class,
+            'check.subscription' => \App\Http\Middleware\CheckSubscriptionStatus::class,
+            'check.module' => \App\Http\Middleware\CheckModuleAccess::class,
+            'check.feature' => \App\Http\Middleware\CheckFeatureAccess::class,
         ]);
     })
     ->withExceptions(function (Exceptions $exceptions) {
