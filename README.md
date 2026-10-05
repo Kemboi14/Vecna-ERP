@@ -1,182 +1,62 @@
 # Vecna ERP
 
-Multi-tenant SaaS ERP platform for Kenya-first businesses. Built on Laravel 11 with PostgreSQL schema-isolated tenancy, Filament admin panels, and modular domain design.
+Multi-tenant business management for Kenyan SMEs: point of sale with M-Pesa, stock control, KRA-ready invoicing and VAT returns, purchasing, double-entry accounting, and payroll with PAYE, SHIF, NSSF and the Housing Levy.
 
----
+Built with Laravel 12, Filament 3, Livewire 3 and stancl/tenancy (one database per workspace).
 
-## Quick Start
+## What is in the box
 
-### 1) Install & configure
+| Module | What it does |
+|---|---|
+| Point of Sale | Tills and shifts with cash-up, barcode terminal, split payments (cash, M-Pesa STK or code, card), voids and partial refunds, 80 mm receipts, Z-reports |
+| Inventory | Products and services, branches and stores, moving-average costing, stock adjustments and transfers with ledger posting, stock card, reorder alerts |
+| Sales | Quotations, sales orders, tax invoices, credit notes, customer payments with allocation, customer statements and aging, PDFs |
+| Purchasing | Purchase orders, goods received notes, supplier bills with three-way matching and price variance, supplier payments, AP aging |
+| Accounting | Chart of accounts for Kenyan SMEs, immutable journals with reversals, expenses with approval, VAT register and VAT3 return, trial balance, P&L, balance sheet, cash flow, bank and M-Pesa reconciliation, books lock date |
+| CRM | Customers (KRA PIN, credit limits, terms), suppliers, leads with activities and conversion |
+| HR & Payroll | Employees, leave under the Employment Act (Kenyan public holidays included), monthly payroll with statutory deductions read from dated rules, payslips, P10 and NSSF/SHIF/Housing Levy schedules |
+| Reports | Sales summary, product profitability, top customers, stock valuation reconciled to the ledger, slow movers |
+
+Each workspace has its own database, users, roles and settings. The central site handles sign-up, workspace discovery, subscription billing (M-Pesa STK Push and Stripe) and the platform admin panel.
+
+## Quick start (local)
+
+Requirements: PHP 8.2+ with `intl`, `pdo_sqlite` (or `pdo_pgsql`), `bcmath`, `mbstring`; Composer; Node 20+ (only to build the optional panel theme).
 
 ```bash
 composer install
 cp .env.example .env
 php artisan key:generate
+touch database/database.sqlite
+php artisan migrate --seed          # central database: plans, super admin
+php artisan serve                   # http://localhost:8000
 ```
 
-Edit `.env`:
-- Set database (PostgreSQL recommended)
-- Set `CENTRAL_DB_*` if you use a separate central DB
+Then open `http://localhost:8000/register` and create a workspace. You will be signed in at `http://{workspace}.localhost:8000/app`. The platform admin panel is `http://localhost:8000/admin` (the seeder prints the admin password unless `SUPER_ADMIN_PASSWORD` is set).
 
-### 2) Migrate & seed
+See [LOCAL_SETUP.md](LOCAL_SETUP.md) for PostgreSQL, M-Pesa sandbox, queues, the scheduler and the demo workspace.
+
+## How it is built
+
+- **Accounting first.** Every document that moves money or stock posts a balanced journal entry through one service (`Modules\Finance\Services\PostingService`). Posted entries are immutable; corrections are reversals. Customer and supplier balances are read from the ledger, and the stock valuation reconciles to the Inventory account.
+- **One way to change stock.** `Modules\Inventory\Services\InventoryService` keeps a moving-average cost and an immutable stock ledger.
+- **Kenyan rules as data.** `config/kenya.php` holds PAYE bands, reliefs, NSSF tiers, SHIF, Housing Levy, NITA, VAT categories, leave entitlements and public holidays, each with an effective date. Review it every July (Finance Act) and February (NSSF).
+- **Access control.** Each screen checks the workspace's plan and the user's permission (`{module}.view` / `{module}.manage`, plus `pos.void`, `finance.post`, `finance.approve`, `payroll.process`, `users.manage`, `settings.manage`). Branch staff only see their branch.
+- **Soft lock.** Workspaces that stop paying become read-only, never deleted.
+
+Details: [SYSTEM_ARCHITECTURE.md](SYSTEM_ARCHITECTURE.md).
+
+## Tests
 
 ```bash
-php artisan migrate:fresh --seed
+php artisan test
 ```
 
-This seeds:
-- Central super admin: `superadmin@vecna.test` / `password`
-- Subscription plans (Starter, Pro, Enterprise)
-- Central roles and permissions
+Each test provisions a real workspace database (SQLite), so tests exercise migrations, seeding, permissions and ledger postings end to end.
 
-### 3) Add a local tenant domain (required for domain-based tenancy)
+## Before going live
 
-Add to `/etc/hosts`:
-```text
-127.0.0.1 acme.vecna.test
-```
-
-### 4) Start the server
-
-```bash
-php artisan serve
-```
-
-### 5) Create your first tenant
-
-- Visit `http://127.0.0.1:8000/admin`
-- Login: `superadmin@vecna.test` / `password`
-- Go to **SaaS Management → Tenants → Create**
-- Fill in tenant details (example):
-  - Tenant id: `acme`
-  - Name: `Acme Ltd`
-  - Plan: `Starter`
-  - Domain: `acme.vecna.test`
-  - Owner email: `owner@acme.test`
-  - Owner password: `password1234`
-
-### 6) Log into the tenant app
-
-- Open `http://acme.vecna.test:8000/app`
-- Login with the owner credentials you set
-
----
-
-## Tenancy & Billing
-
-### Architecture
-
-- **Multi-tenant**: PostgreSQL schema isolation via `stancl/tenancy`
-- **Modular**: Domain modules under `/modules`
-- **Admin panels**: Central (`/admin`) and tenant (`/app`) via Filament
-- **Subscription lifecycle**: Soft-lock read-only mode for non-active tenants
-
-### Subscription states
-
-- `trialing`, `active`, `past_due`, `suspended`, `canceled`
-- Soft-lock middleware blocks write requests when not `active`
-- Grace period configurable via `grace_ends_at`
-
-### Billing providers
-
-- **Stripe**: Webhook verification + event mapping (`invoice.payment_succeeded` → active, etc.)
-- **M-Pesa**: Basic payload validation + status mapping
-- Providers registered via `BillingManager` in Core module
-
-### Webhook endpoints
-
-- `POST /webhooks/stripe` (CSRF-exempt)
-- `POST /webhooks/mpesa` (CSRF-exempt)
-
-Configure in `.env`:
-```env
-STRIPE_SECRET=sk_...
-STRIPE_WEBHOOK_SECRET=whsec_...
-
-MPESA_CONSUMER_KEY=...
-MPESA_CONSUMER_SECRET=...
-MPESA_SHORTCODE=...
-```
-
----
-
-## Development
-
-### Modules
-
-- `modules/Core`: Tenancy, users, permissions, billing scaffolding
-- Add new modules under `/modules/YourDomain`
-
-### Testing soft-lock
-
-In `/admin → Tenants`, use the **Subscription** action group:
-- **Mark Suspended** → tenant becomes read-only
-- **Mark Active** → writes work again
-
-### Adding a new billing provider
-
-1. Implement `Modules\Core\Payments\BillingProvider`
-2. Register in `CoreServiceProvider`
-3. Add webhook controller and routes (see Stripe/M-Pesa examples)
-
----
-
-## About Laravel
-
-Vecna ERP is built on Laravel 11. For framework details, see the [Laravel documentation](https://laravel.com/docs).
-
-Laravel is a web application framework with expressive, elegant syntax. We believe development must be an enjoyable and creative experience to be truly fulfilling. Laravel takes the pain out of development by easing common tasks used in many web projects, such as:
-
-- [Simple, fast routing engine](https://laravel.com/docs/routing).
-- [Powerful dependency injection container](https://laravel.com/docs/container).
-- Multiple back-ends for [session](https://laravel.com/docs/session) and [cache](https://laravel.com/docs/cache) storage.
-- Expressive, intuitive [database ORM](https://laravel.com/docs/eloquent).
-- Database agnostic [schema migrations](https://laravel.com/docs/migrations).
-- [Robust background job processing](https://laravel.com/docs/queues).
-- [Real-time event broadcasting](https://laravel.com/docs/broadcasting).
-
-Laravel is accessible, powerful, and provides tools required for large, robust applications.
-
-## Learning Laravel
-
-Laravel has the most extensive and thorough [documentation](https://laravel.com/docs) and video tutorial library of all modern web application frameworks, making it a breeze to get started with the framework.
-
-You may also try the [Laravel Bootcamp](https://bootcamp.laravel.com), where you will be guided through building a modern Laravel application from scratch.
-
-If you don't feel like reading, [Laracasts](https://laracasts.com) can help. Laracasts contains thousands of video tutorials on a range of topics including Laravel, modern PHP, unit testing, and JavaScript. Boost your skills by digging into our comprehensive video library.
-
-## Laravel Sponsors
-
-We would like to extend our thanks to the following sponsors for funding Laravel development. If you are interested in becoming a sponsor, please visit the [Laravel Partners program](https://partners.laravel.com).
-
-### Premium Partners
-
-- **[Vehikl](https://vehikl.com/)**
-- **[Tighten Co.](https://tighten.co)**
-- **[WebReinvent](https://webreinvent.com/)**
-- **[Kirschbaum Development Group](https://kirschbaumdevelopment.com)**
-- **[64 Robots](https://64robots.com)**
-- **[Curotec](https://www.curotec.com/services/technologies/laravel/)**
-- **[Cyber-Duck](https://cyber-duck.co.uk)**
-- **[DevSquad](https://devsquad.com/hire-laravel-developers)**
-- **[Jump24](https://jump24.co.uk)**
-- **[Redberry](https://redberry.international/laravel/)**
-- **[Active Logic](https://activelogic.com)**
-- **[byte5](https://byte5.de)**
-- **[OP.GG](https://op.gg)**
-
-## Contributing
-
-Thank you for considering contributing to the Laravel framework! The contribution guide can be found in the [Laravel documentation](https://laravel.com/docs/contributions).
-
-## Code of Conduct
-
-In order to ensure that the Laravel community is welcoming to all, please review and abide by the [Code of Conduct](https://laravel.com/docs/contributions#code-of-conduct).
-
-## Security Vulnerabilities
-
-If you discover a security vulnerability within Laravel, please send an e-mail to Taylor Otwell via [taylor@laravel.com](mailto:taylor@laravel.com). All security vulnerabilities will be promptly addressed.
-
-## License
-
-The Laravel framework is open-sourced software licensed under the [MIT license](https://opensource.org/licenses/MIT).
+- Confirm statutory rates in `config/kenya.php` and the CSV layouts of the P10, NSSF and SHA schedules with your tax adviser.
+- KRA eTIMS: invoice and receipt fields are stored and printed, but submission to KRA is not yet integrated.
+- Replace the placeholder statistics and testimonials on the landing page with real ones.
+- Set `MPESA_CALLBACK_SECRET`, use HTTPS, run the queue worker and the scheduler.

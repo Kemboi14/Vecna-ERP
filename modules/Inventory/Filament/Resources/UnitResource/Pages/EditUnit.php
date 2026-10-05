@@ -3,17 +3,14 @@
 namespace Modules\Inventory\Filament\Resources\UnitResource\Pages;
 
 use Modules\Inventory\Filament\Resources\UnitResource;
-use Filament\Actions;
 use Filament\Resources\Pages\EditRecord;
 
 class EditUnit extends EditRecord
 {
     protected static string $resource = UnitResource::class;
 
-    protected function getHeaderActions(): array
+    protected function getRedirectUrl(): string
     {
-        return [
-            Actions\DeleteAction::make(),
-        ];
+        return static::getResource()::getUrl('index');
     }
 }

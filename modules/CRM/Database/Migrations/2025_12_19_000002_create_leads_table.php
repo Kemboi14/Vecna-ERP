@@ -10,36 +10,40 @@ return new class extends Migration
     {
         Schema::create('leads', function (Blueprint $table) {
             $table->id();
-            $table->string('lead_number')->unique();
-            $table->string('first_name');
-            $table->string('last_name');
+            $table->string('number')->unique();               // LEAD-00001
+            $table->string('name');
             $table->string('company_name')->nullable();
-            $table->string('email');
-            $table->string('phone');
-            $table->string('mobile')->nullable();
-            $table->text('address')->nullable();
-            $table->string('city')->nullable();
-            $table->enum('source', ['website', 'referral', 'cold_call', 'social_media', 'trade_show', 'walk_in', 'advertisement']);
-            $table->enum('status', ['new', 'contacted', 'qualified', 'proposal_sent', 'negotiation', 'won', 'lost', 'unqualified']);
-            $table->decimal('estimated_value', 12, 2)->nullable();
-            $table->date('follow_up_date')->nullable();
+            $table->string('email')->nullable();
+            $table->string('phone', 30)->nullable();
+            $table->string('source')->default('walk_in');     // walk_in, referral, website, phone, social_media, event, other
+            $table->string('status')->default('new');         // new, contacted, qualified, proposal, won, lost
+            $table->decimal('estimated_value', 15, 2)->nullable();
+            $table->date('next_follow_up')->nullable();
             $table->text('notes')->nullable();
-            $table->json('requirements')->nullable();
-            $table->foreignId('customer_id')->nullable()->constrained('customers')->onDelete('restrict');
-            $table->foreignId('assigned_to')->nullable()->constrained('users')->onDelete('set null');
-            $table->foreignId('created_by')->constrained('users')->onDelete('restrict');
-            $table->foreignId('tenant_id')->constrained()->onDelete('cascade');
+            $table->string('lost_reason')->nullable();
+            $table->foreignId('customer_id')->nullable()->constrained('customers')->nullOnDelete();
+            $table->foreignId('assigned_to')->nullable()->constrained('users')->nullOnDelete();
+            $table->foreignId('created_by')->nullable()->constrained('users')->nullOnDelete();
+            $table->timestamp('converted_at')->nullable();
             $table->timestamps();
-            
-            $table->index(['tenant_id', 'lead_number']);
-            $table->index(['tenant_id', 'status']);
-            $table->index(['tenant_id', 'source']);
-            $table->index(['first_name', 'last_name', 'company_name', 'email']);
+
+            $table->index(['status', 'next_follow_up']);
+        });
+
+        Schema::create('lead_activities', function (Blueprint $table) {
+            $table->id();
+            $table->foreignId('lead_id')->constrained('leads')->cascadeOnDelete();
+            $table->string('type')->default('note');          // call, meeting, email, note
+            $table->text('summary');
+            $table->timestamp('occurred_at')->useCurrent();
+            $table->foreignId('user_id')->nullable()->constrained('users')->nullOnDelete();
+            $table->timestamps();
         });
     }
 
     public function down(): void
     {
+        Schema::dropIfExists('lead_activities');
         Schema::dropIfExists('leads');
     }
 };

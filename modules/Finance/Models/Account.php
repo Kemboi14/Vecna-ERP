@@ -2,241 +2,137 @@
 
 namespace Modules\Finance\Models;
 
-use App\Models\User;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 
+/**
+ * Ledger account. Balances are computed from posted journal lines.
+ */
 class Account extends Model
 {
+    public const TYPES = [
+        'asset' => 'Asset',
+        'liability' => 'Liability',
+        'equity' => 'Equity',
+        'revenue' => 'Revenue',
+        'expense' => 'Expense',
+    ];
+
+    public const SUBTYPES = [
+        'header' => 'Header (group)',
+        'cash' => 'Cash / bank',
+        'current_asset' => 'Current asset',
+        'inventory' => 'Inventory',
+        'fixed_asset' => 'Fixed asset',
+        'current_liability' => 'Current liability',
+        'tax_liability' => 'Tax liability',
+        'statutory_liability' => 'Statutory deduction',
+        'long_term_liability' => 'Long-term liability',
+        'equity' => 'Equity',
+        'operating_revenue' => 'Operating revenue',
+        'other_revenue' => 'Other revenue',
+        'cost_of_sales' => 'Cost of sales',
+        'operating_expense' => 'Operating expense',
+        'other_expense' => 'Other expense',
+        'finance_cost' => 'Finance cost',
+        'income_tax' => 'Income tax',
+    ];
+
+    protected $attributes = ['is_postable' => true, 'is_cash_account' => false, 'is_system' => false, 'is_active' => true];
+
     protected $fillable = [
-        'code',
-        'name',
-        'type',
-        'subtype',
-        'parent_id',
-        'opening_balance',
-        'current_balance',
-        'opening_balance_fy',
-        'fy_start_date',
-        'fy_end_date',
-        'vat_applicable',
-        'vat_rate',
-        'is_contra',
-        'is_cash_account',
-        'is_system_account',
-        'is_active',
-        'description',
-        'created_by',
-        'updated_by',
+        'code', 'name', 'type', 'subtype', 'normal_balance', 'parent_id', 'system_key',
+        'is_postable', 'is_cash_account', 'is_system', 'is_active', 'description',
     ];
 
     protected $casts = [
-        'opening_balance' => 'decimal:2',
-        'current_balance' => 'decimal:2',
-        'opening_balance_fy' => 'decimal:2',
-        'vat_rate' => 'decimal:4',
-        'is_active' => 'boolean',
-        'vat_applicable' => 'boolean',
-        'is_contra' => 'boolean',
+        'is_postable' => 'boolean',
         'is_cash_account' => 'boolean',
-        'is_system_account' => 'boolean',
-        'fy_start_date' => 'date',
-        'fy_end_date' => 'date',
+        'is_system' => 'boolean',
+        'is_active' => 'boolean',
     ];
+
+    protected static function booted(): void
+    {
+        static::saving(function (Account $account) {
+            $account->normal_balance ??= in_array($account->type, ['asset', 'expense'], true) ? 'debit' : 'credit';
+        });
+
+        static::deleting(function (Account $account) {
+            if (! $account->canBeDeleted()) {
+                throw new \RuntimeException("Account {$account->code} cannot be deleted: it is a system account or has postings/sub-accounts.");
+            }
+        });
+    }
 
     public function parent(): BelongsTo
     {
-        return $this->belongsTo(Account::class, 'parent_id');
+        return $this->belongsTo(self::class, 'parent_id');
     }
 
     public function children(): HasMany
     {
-        return $this->hasMany(Account::class, 'parent_id');
+        return $this->hasMany(self::class, 'parent_id');
     }
 
-    public function journalEntryLines(): HasMany
+    public function lines(): HasMany
     {
         return $this->hasMany(JournalEntryLine::class);
     }
 
-    public function createdBy(): BelongsTo
-    {
-        return $this->belongsTo(User::class, 'created_by');
-    }
-
-    public function updatedBy(): BelongsTo
-    {
-        return $this->belongsTo(User::class, 'updated_by');
-    }
-
-    public function getDebitTotalAttribute(): float
-    {
-        return $this->journalEntryLines()->where('type', 'debit')->sum('amount');
-    }
-
-    public function getCreditTotalAttribute(): float
-    {
-        return $this->journalEntryLines()->where('type', 'credit')->sum('amount');
-    }
-
-    public function getBalanceAttribute(): float
-    {
-        $debitTotal = $this->debit_total;
-        $creditTotal = $this->credit_total;
-
-        // Handle contra accounts (reverse normal balance calculation)
-        if ($this->is_contra) {
-            // Contra asset accounts: credit increases balance
-            if (in_array($this->type, ['asset'])) {
-                return $creditTotal - $debitTotal;
-            }
-            // Contra liability/equity/revenue accounts: debit increases balance
-            return $debitTotal - $creditTotal;
-        }
-
-        // Normal accounts
-        if (in_array($this->type, ['asset'])) {
-            return $debitTotal - $creditTotal;
-        }
-        
-        // For liability, equity, revenue accounts: credit increases balance
-        return $creditTotal - $debitTotal;
-    }
-
-    public function getFullCodeAttribute(): string
-    {
-        if ($this->parent) {
-            return $this->parent->full_code . '.' . $this->code;
-        }
-        return $this->code;
-    }
-
-    public function getFullNameAttribute(): string
-    {
-        if ($this->parent) {
-            return $this->parent->full_name . ' > ' . $this->name;
-        }
-        return $this->name;
-    }
-
-    public function getLevelAttribute(): int
-    {
-        if ($this->parent) {
-            return $this->parent->level + 1;
-        }
-        return 1;
-    }
-
-    public function scopeActive($query)
+    public function scopeActive(Builder $query): Builder
     {
         return $query->where('is_active', true);
     }
 
-    public function scopeByType($query, string $type)
+    public function scopePostable(Builder $query): Builder
+    {
+        return $query->where('is_postable', true)->where('is_active', true);
+    }
+
+    public function scopeCashAccounts(Builder $query): Builder
+    {
+        return $query->postable()->where('is_cash_account', true);
+    }
+
+    public function scopeOfType(Builder $query, string $type): Builder
     {
         return $query->where('type', $type);
     }
 
-    public function scopeBySubtype($query, string $subtype)
+    public function isDebitNormal(): bool
     {
-        return $query->where('subtype', $subtype);
+        return $this->normal_balance === 'debit';
     }
 
-    public function scopeVatApplicable($query)
+    /**
+     * Balance in the account's normal direction (positive = normal).
+     */
+    public function balance(?string $from = null, ?string $to = null): float
     {
-        return $query->where('vat_applicable', true);
+        $query = JournalEntryLine::query()
+            ->where('account_id', $this->id)
+            ->whereHas('journalEntry', function (Builder $q) use ($from, $to) {
+                $q->whereIn('status', [JournalEntry::STATUS_POSTED, JournalEntry::STATUS_REVERSED]);
+                $from && $q->whereDate('entry_date', '>=', $from);
+                $to && $q->whereDate('entry_date', '<=', $to);
+            });
+
+        $debit = (float) (clone $query)->sum('debit');
+        $credit = (float) (clone $query)->sum('credit');
+
+        return round($this->isDebitNormal() ? $debit - $credit : $credit - $debit, 2);
     }
 
-    public function scopeCashAccounts($query)
+    public function getFullNameAttribute(): string
     {
-        return $query->where('is_cash_account', true);
-    }
-
-    public function scopeSystemAccounts($query)
-    {
-        return $query->where('is_system_account', true);
-    }
-
-    public function scopeRoot($query)
-    {
-        return $query->whereNull('parent_id');
-    }
-
-    public function scopeOrdered($query)
-    {
-        return $query->orderBy('code');
+        return "{$this->code} · {$this->name}";
     }
 
     public function canBeDeleted(): bool
     {
-        // Cannot delete if has children
-        if ($this->children()->count() > 0) {
-            return false;
-        }
-
-        // Cannot delete if has journal entries
-        if ($this->journalEntryLines()->count() > 0) {
-            return false;
-        }
-
-        // Cannot delete if system account
-        if ($this->is_system_account) {
-            return false;
-        }
-
-        return true;
-    }
-
-    public static function generateCode(string $type, string $subtype, ?Account $parent = null): string
-    {
-        $baseCodes = [
-            'asset' => [
-                'current_asset' => '1000',
-                'fixed_asset' => '1500',
-                'inventory' => '1300',
-                'accounts_receivable' => '1200',
-                'cash' => '1000',
-            ],
-            'liability' => [
-                'current_liability' => '2000',
-                'long_term_liability' => '2500',
-                'accounts_payable' => '2000',
-            ],
-            'equity' => [
-                'share_capital' => '3000',
-                'retained_earnings' => '3100',
-            ],
-            'revenue' => [
-                'sales_revenue' => '4000',
-                'service_revenue' => '4100',
-                'other_revenue' => '4200',
-            ],
-            'expense' => [
-                'cost_of_goods_sold' => '5000',
-                'operating_expense' => '6000',
-                'other_expense' => '7000',
-            ],
-        ];
-
-        $baseCode = $baseCodes[$type][$subtype] ?? '0000';
-
-        if ($parent) {
-            // Get existing siblings to generate next number
-            $lastSibling = Account::where('parent_id', $parent->id)
-                ->orderBy('code', 'desc')
-                ->first();
-
-            if ($lastSibling) {
-                $lastNumber = intval(substr($lastSibling->code, -3));
-                $nextNumber = $lastNumber + 1;
-            } else {
-                $nextNumber = 1;
-            }
-
-            return $parent->code . str_pad($nextNumber, 3, '0', STR_PAD_LEFT);
-        }
-
-        return $baseCode;
+        return ! $this->is_system && ! $this->children()->exists() && ! $this->lines()->exists();
     }
 }

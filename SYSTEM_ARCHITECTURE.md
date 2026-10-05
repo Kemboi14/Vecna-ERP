@@ -1,103 +1,58 @@
-# Vecna ERP - System Architecture Documentation
+# System architecture
 
-## Overview
-Vecna ERP is a modern, scalable enterprise resource planning platform built with Laravel. The architecture is designed to support multiple tenants (companies) within a single application instance while maintaining strict data isolation and modularity.
+## Tenancy
 
-## Technical Stack
+- **Central database**: tenants and domains, subscription plans and payments, platform super admins, the workspace directory (`tenant_users`: e-mail → workspace, used only by "find my workspace"), sessions, cache, queued jobs.
+- **Workspace database** (one per tenant): users, roles and permissions, settings, document numbering, and all business data. No business table has a `tenant_id`; isolation is physical.
+- Tenants are identified by domain (`{slug}.{TENANT_DOMAIN_SUFFIX}`). `routes/web.php` only answers on central domains; `routes/tenant.php`, module routes and the `/app` panel only on workspace domains. Unknown workspace domains return 404.
+- Provisioning (`Modules\Core\Services\TenantProvisioner`): create tenant + domain → create database → migrate each module path in dependency order (`config/tenancy.php` `migration_paths`) → seed (permissions, chart of accounts, units, main branch, leave types) → company profile → owner user → directory entry.
 
-| Component | Technology | Rationale |
-| :--- | :--- | :--- |
-| **Backend** | Laravel 11.x (PHP 8.2+) | Modern features, robust ecosystems, and built-in security. |
-| **Tenancy** | stancl/tenancy | Multi-database/schema isolation for true tenant data separation. |
-| **Frontend** | Livewire 3 + Alpine.js | Reactive interfaces with server-side simplicity (As per Master Prompt). |
-| **Database** | PostgreSQL 15+ | Robust relational support, advanced indexing, and schema support. |
-| **Styling** | Tailwind CSS | Utility-first CSS for rapid, consistent UI development. |
-| **Admin** | Filament | Rapid development of Super Admin and Tenant Admin panels. |
-| **In-Memory** | Redis | High-performance caching and reliable queue management. |
+## Modules
 
-## Architectural Diagrams
+`modules/{Core, Inventory, Finance, CRM, Purchasing, Sales, POS, HR, Reports}`, each with its own provider, migrations, models, services, Filament screens, views and routes. Migration order (a module may only reference earlier ones): tenant core → Inventory → Finance → CRM → Purchasing → Sales → POS → HR.
 
-### 1. High-Level System Architecture
-The following diagram illustrates the relationship between the central application, the Core module, and the domain-specific modules.
+Business logic lives in services (e.g. `InvoiceService::issue()`, `CheckoutService::complete()`, `PayrollService::approve()`), never in model observers. Every workflow step runs in a database transaction and writes an audit record (`audit_logs`, append-only).
 
-```mermaid
-graph TD
-    User((User)) --> WebServer[Web Server / Nginx]
-    WebServer --> Laravel[Laravel Application]
-    
-    subgraph Core "Core Infrastructure"
-        Middleware[Tenancy Middleware]
-        Auth[Auth Service]
-        Base[Base Models/Traits]
-    end
-    
-    subgraph Modules "Feature Modules"
-        Finance[Finance Module]
-        HR[HR Module]
-        Inventory[Inventory Module]
-    end
-    
-    Laravel --> Middleware
-    Middleware --> DB[(PostgreSQL)]
-    
-    Modules -.-> Core
-    Laravel --> Modules
-```
+## Accounting model
 
-### 2. Multi-Tenancy Request Lifecycle
-This sequence diagram shows how a request is identified and scoped to a specific tenant.
+- `PostingService::post()` is the only writer of journal entries. It enforces balance to the cent, postable and active accounts, and the books lock date (`finance.books_locked_until`). Posted entries cannot be edited or deleted; `reverse()` creates a mirror entry.
+- Automatic postings use accounts by `system_key` (see `Modules\Finance\Support\ChartOfAccounts`), so accountants can rename accounts freely.
+- Accounts receivable and payable lines carry the customer or supplier as `party`; party balances, statements and aging come from these lines.
 
-```mermaid
-sequenceDiagram
-    participant U as User/Browser
-    participant M as TenancyMiddleware
-    participant C as App Container
-    participant T as Tenant Model
-    participant DB as PostgreSQL
-    
-    U->>M: HTTP Request (host: company.vecna.com)
-    M->>T: Find Tenant by domain
-    T->>DB: SELECT * FROM tenants WHERE domain = ...
-    DB-->>T: tenant_data
-    T-->>M: Tenant Instance
-    M->>C: Bind 'tenant' instance
-    M->>U: Process Request (Models auto-scoped)
-```
+| Event | Debit | Credit |
+|---|---|---|
+| POS sale | Cash / M-Pesa / card clearing; COGS | Sales or service revenue (net); VAT output; Inventory |
+| Invoice issued | Accounts receivable (gross); COGS | Revenue (net); VAT output; Inventory |
+| Customer payment | Cash / bank / M-Pesa | Accounts receivable |
+| Credit note | Sales returns; VAT output; Inventory (restock) | Accounts receivable; COGS |
+| Goods received | Inventory | Goods received not invoiced |
+| Supplier bill | GRNI (+/- purchase price variance), expense accounts, VAT input | Accounts payable; withholding tax payable |
+| Supplier payment | Accounts payable | Cash / bank / M-Pesa |
+| Expense approved / paid | Expense; VAT input / Accounts payable | Accounts payable / Cash or bank |
+| Stock adjustment | Inventory or adjustments expense (opening stock: equity) | The other side |
+| Payroll approved | Salaries; employer NSSF, Housing Levy, NITA | PAYE, NSSF, SHIF, Housing Levy, NITA, HELB, other deductions, net salaries payable |
+| Payroll paid | Net salaries payable | Bank / M-Pesa |
+| Till variance | Cash on hand / general expense | Other income / cash on hand |
 
-## Architectural Patterns
+## VAT
 
-### 1. Modular Monolith
-To avoid the complexity of microservices while maintaining high cohesion, Vecna uses a modular monolith structure.
-- **Directory:** `/modules`
-- **Isolation:** Each module (Finance, HR, Inventory) contains its own Models, Controllers, and Service Providers.
-- **Autoloading:** PSR-4 mapped in `composer.json` to the `Modules\\` namespace.
+`VatCalculationService` computes net and VAT per line by tax category (standard 16%, zero-rated, exempt), inclusive or exclusive of VAT, and writes the VAT register (`vat_transactions`) for every invoice, credit note, POS sale, bill and expense. Voids and returns add negative rows in the current period; filed periods are never changed. The VAT return page builds the VAT3 summary and the iTax sales and purchases schedules from the register.
 
-### 2. Multi-Tenancy (Schema-Isolated)
-The system uses a **Multi-Database (Isolated PostgreSQL Schemas)** model as powered by `stancl/tenancy`.
-- **Identification:** Tenants are identified via the request hostname (subdomain or custom domain).
-- **Isolation:** Each tenant's data resides in a separate PostgreSQL schema, ensuring strict isolation and preventing cross-tenant data leaks.
-- **Provisioning:** Automated schema creation and migration execution during tenant onboarding.
+## Inventory costing
 
-## Core Workflows
+Weighted moving average per product, excluding VAT, updated on every receipt. Issues are costed at the current average and the cost is stored on the document line, so margins and COGS never change after the fact. Reversals take stock back out at the original cost. Stock valuation equals the Inventory account balance.
 
-### 1. Tenant Onboarding Workflow
-The process of adding a new organization to the platform.
-1. **Creation:** Admin creates a record in the `tenants` table (Name, Domain, Settings).
-2. **DNS Setup:** The tenant's domain or subdomain is pointed to the application IP.
-3. **Provisioning:** Initial seed data (default roles, chart of accounts) is generated for the new `tenant_id`.
-4. **Access:** Tenant admins are invited to the system via the `Core` module's auth flow.
+## Access control
 
-### 2. Module Development Workflow
-Process for adding a new functional module to the ERP.
-1. **Structure:** Create directory in `modules/ModuleName`.
-2. **Provider:** Define a `ModuleNameServiceProvider` to load migrations and configuration.
-3. **Registration:** Register the provider in `bootstrap/providers.php`.
-4. **Scoping:** Apply the `TenantScoped` trait to all new models requiring data isolation.
+- Plan gating: `Modules\Core\Support\Plan::allows('finance')` (plan `features.modules`) and limits (`max_users`, `max_locations`, `max_employees`).
+- Permissions: `Modules\Core\Support\Permissions` defines `{module}.view|manage` plus special permissions and the default roles (Owner, Administrator, Accountant, Branch Manager, Cashier, Storekeeper, Sales Officer, HR Officer, Viewer). Roles are editable per workspace.
+- Branch scoping: models using `App\Traits\BranchAware` are filtered to the user's branch; owners, administrators and users without a branch see everything.
+- Subscription soft lock: when a workspace is not in good standing, every model write in that workspace throws `WorkspaceReadOnlyException`; reading and exporting still work and the Subscription page stays available.
 
-## Database Strategy
-- **Shared Schema:** Unified database structure for all tenants.
-- **Migration loading:** Managed by module-specific Service Providers.
+## Billing lifecycle
 
----
-*Created on: 2025-12-19*
-| *Version: 1.1 (Workflows & Diagrams)*
+trialing → active (payment received) → past_due (period ended, grace period `VECNA_GRACE_DAYS`) → suspended (read-only). `php artisan vecna:subscriptions` runs daily. M-Pesa STK callbacks are authenticated with a secret in the URL and matched by CheckoutRequestID; Stripe webhooks are signature-verified. Both are idempotent.
+
+## Kenya statutory configuration
+
+`config/kenya.php` is the single source of statutory parameters, each dated with `effective_from`, so historical payroll and tax periods are recomputed with the rules in force at the time. Add a new dated entry when the law changes; never edit an old one.

@@ -2,34 +2,41 @@
 
 namespace Modules\Core\Services;
 
-use Modules\Core\Models\Tenant;
+use App\Models\User;
+use Modules\Core\Support\Plan;
+use Modules\Inventory\Models\Location;
 
+/**
+ * Live usage counts inside the current tenant, checked against plan limits.
+ */
 class UsageTrackingService
 {
-    public function recordUsage(Tenant $tenant, string $metric, int $increment = 1): void
+    public function usage(string $limit): int
     {
-        $usage = $tenant->data['usage'] ?? [];
-        $usage[$metric] = ($usage[$metric] ?? 0) + $increment;
-
-        $tenant->update([
-            'data' => array_merge($tenant->data ?? [], ['usage' => $usage]),
-        ]);
+        return match ($limit) {
+            'max_users' => User::query()->where('is_active', true)->count(),
+            'max_locations' => Location::query()->count(),
+            'max_employees' => class_exists(\Modules\HR\Models\Employee::class)
+                ? \Modules\HR\Models\Employee::query()->withoutGlobalScopes()->where('status', '!=', 'terminated')->count()
+                : 0,
+            default => 0,
+        };
     }
 
-    public function getUsage(Tenant $tenant, string $metric): int
+    public function hasCapacity(string $limit): bool
     {
-        return $tenant->data['usage'][$metric] ?? 0;
+        return Plan::withinLimit($limit, $this->usage($limit));
     }
 
-    public function hasCapacity(Tenant $tenant, string $metric): bool
+    /** @return array<string, array{used: int, limit: int|null}> */
+    public function summary(): array
     {
-        $usage = $this->getUsage($tenant, $metric);
-        $limit = app(SubscriptionService::class)->getFeatureLimit($tenant, $metric);
+        $summary = [];
 
-        if ($limit === -1) { // -1 could represent unlimited
-            return true;
+        foreach (array_keys(config('vecna.plan_limits')) as $limit) {
+            $summary[$limit] = ['used' => $this->usage($limit), 'limit' => Plan::limit($limit)];
         }
 
-        return $usage < $limit;
+        return $summary;
     }
 }

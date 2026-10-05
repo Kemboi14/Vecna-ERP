@@ -2,23 +2,18 @@
 
 namespace Modules\Core\Payments;
 
+use Modules\Core\Models\SubscriptionPayment;
+use Modules\Core\Models\SubscriptionPlan;
 use Modules\Core\Models\Tenant;
 
+/**
+ * Collects Vecna subscription fees through M-Pesa STK Push. The callback
+ * (MpesaWebhookController) is matched by CheckoutRequestID.
+ */
 class MpesaPaymentProvider implements BillingProvider
 {
-    protected string $consumerKey;
-    protected string $consumerSecret;
-    protected string $shortCode;
-    protected string $baseUrl;
-
-    public function __construct()
+    public function __construct(protected ?Daraja $daraja = null)
     {
-        $this->consumerKey = config('services.mpesa.key');
-        $this->consumerSecret = config('services.mpesa.secret');
-        $this->shortCode = config('services.mpesa.shortcode');
-        $this->baseUrl = config('services.mpesa.env') === 'production'
-            ? 'https://api.safaricom.co.ke'
-            : 'https://sandbox.safaricom.co.ke';
     }
 
     public function providerKey(): string
@@ -26,47 +21,31 @@ class MpesaPaymentProvider implements BillingProvider
         return 'mpesa';
     }
 
-    public function createCustomer(Tenant $tenant): array
+    public function charge(Tenant $tenant, SubscriptionPlan $plan, array $options = []): SubscriptionPayment
     {
-        return [
-            'success' => false,
-            'message' => 'M-Pesa billing customer provisioning not implemented yet.',
-        ];
-    }
+        $phone = (string) ($options['phone'] ?? '');
+        $amount = (float) $plan->price;
 
-    public function createSubscription(Tenant $tenant, int $planId): array
-    {
-        return [
-            'success' => false,
-            'message' => 'M-Pesa subscription billing not implemented yet.',
-        ];
-    }
+        $result = ($this->daraja ?? Daraja::fromConfig())->stkPush(
+            phone: $phone,
+            amount: $amount,
+            accountReference: strtoupper(substr($tenant->id, 0, 12)),
+            description: 'Vecna ' . $plan->name,
+            callbackUrl: route('webhooks.mpesa', ['secret' => config('vecna.billing.mpesa_callback_secret')]),
+        );
 
-    public function cancelSubscription(Tenant $tenant): array
-    {
-        return [
-            'success' => false,
-            'message' => 'M-Pesa subscription cancellation not implemented yet.',
-        ];
-    }
-
-    public function initiateStkPush(string $phoneNumber, float $amount, string $accountReference, string $transactionDesc): array
-    {
-        // Placeholder for M-Pesa STK Push logic
-        // 1. Get Access Token
-        // 2. Prepare Payload
-        // 3. Send Request to Safaricom
-
-        return [
-            'success' => true,
-            'merchant_request_id' => 'mock_id_' . uniqid(),
-            'message' => 'STK Push initiated successfully.',
-        ];
-    }
-
-    public function verifyTransaction(string $checkoutRequestId): bool
-    {
-        // Placeholder for checking transaction status
-        return true;
+        return SubscriptionPayment::create([
+            'tenant_id' => $tenant->id,
+            'plan_id' => $plan->id,
+            'provider' => 'mpesa',
+            'reference' => $result['CheckoutRequestID'],
+            'merchant_request_id' => $result['MerchantRequestID'] ?? null,
+            'phone_number' => Daraja::normalizePhone($phone),
+            'amount' => $amount,
+            'currency' => $plan->currency ?? 'KES',
+            'status' => SubscriptionPayment::STATUS_PENDING,
+            'period_start' => now()->toDateString(),
+            'period_end' => ($plan->billing_period === 'yearly' ? now()->addYear() : now()->addMonth())->toDateString(),
+        ]);
     }
 }

@@ -2,266 +2,150 @@
 
 namespace Modules\Finance\Services;
 
-use Modules\Finance\Models\Account;
-use Modules\Finance\Models\JournalEntryLine;
+use Illuminate\Database\Eloquent\Model;
+use Illuminate\Support\Carbon;
+use Modules\Core\Support\Money;
 use Modules\Finance\Models\VatTransaction;
 
+/**
+ * Kenyan VAT: calculation per tax category and the VAT register used for monthly returns.
+ *
+ * Categories (VAT Act 2013): standard (16%), zero_rated (0%, input VAT claimable),
+ * exempt (no VAT, input VAT not claimable).
+ */
 class VatCalculationService
 {
-    private const KENYA_VAT_RATE = 0.16; // 16% standard VAT rate
-    private const ZERO_RATED_VAT = 0.00;
-    private const EXEMPT_VAT = 0.00;
+    public const STANDARD = 'standard';
+    public const ZERO_RATED = 'zero_rated';
+    public const EXEMPT = 'exempt';
 
-    public function calculateVat(float $amount, string $vatType = 'standard'): array
+    /** @return array<string, string> */
+    public static function categoryOptions(): array
     {
-        $rate = match($vatType) {
-            'standard' => self::KENYA_VAT_RATE,
-            'zero_rated' => self::ZERO_RATED_VAT,
-            'exempt' => self::EXEMPT_VAT,
-            default => self::KENYA_VAT_RATE,
-        };
+        return collect(config('kenya.vat.categories'))->map(fn ($c) => $c['label'])->all();
+    }
 
-        $vatAmount = $amount * $rate;
-        $netAmount = $amount;
-        $grossAmount = $netAmount + $vatAmount;
+    public function rate(?string $category): float
+    {
+        return (float) config('kenya.vat.categories.' . ($category ?: self::STANDARD) . '.rate', 0);
+    }
+
+    /**
+     * Amounts for one document line.
+     *
+     * @return array{gross_before_discount: float, discount: float, net: float, vat: float, gross: float, rate: float}
+     */
+    public function line(float $quantity, float $unitPrice, float $discountPercent = 0, ?string $category = self::STANDARD, bool $pricesIncludeVat = true): array
+    {
+        $rate = $this->rate($category);
+        $base = Money::round($quantity * $unitPrice);
+        $discount = Money::round($base * max(0, min(100, $discountPercent)) / 100);
+        $afterDiscount = Money::round($base - $discount);
+
+        $split = $pricesIncludeVat ? Money::splitInclusive($afterDiscount, $rate) : Money::addTax($afterDiscount, $rate);
 
         return [
-            'net_amount' => $netAmount,
-            'vat_amount' => $vatAmount,
-            'vat_rate' => $rate,
-            'gross_amount' => $grossAmount,
-            'vat_type' => $vatType,
+            'gross_before_discount' => $base,
+            'discount' => $discount,
+            'net' => $split['net'],
+            'vat' => $split['tax'],
+            'gross' => $split['gross'],
+            'rate' => $rate,
         ];
     }
 
-    public function calculateVatFromGross(float $grossAmount, string $vatType = 'standard'): array
+    /**
+     * Group line amounts by tax category: [category => ['net' => x, 'vat' => y]].
+     *
+     * @param iterable<array{tax_category: string, net: float, vat: float}> $lines
+     * @return array<string, array{net: float, vat: float}>
+     */
+    public function summarise(iterable $lines): array
     {
-        $rate = match($vatType) {
-            'standard' => self::KENYA_VAT_RATE,
-            'zero_rated' => self::ZERO_RATED_VAT,
-            'exempt' => self::EXEMPT_VAT,
-            default => self::KENYA_VAT_RATE,
-        };
+        $summary = [];
 
-        $netAmount = $rate > 0 ? $grossAmount / (1 + $rate) : $grossAmount;
-        $vatAmount = $grossAmount - $netAmount;
-
-        return [
-            'net_amount' => $netAmount,
-            'vat_amount' => $vatAmount,
-            'vat_rate' => $rate,
-            'gross_amount' => $grossAmount,
-            'vat_type' => $vatType,
-        ];
-    }
-
-    public function isVatApplicable(Account $account): bool
-    {
-        return $account->vat_applicable && $account->vat_rate > 0;
-    }
-
-    public function getVatRateForAccount(Account $account): float
-    {
-        return $this->isVatApplicable($account) ? $account->vat_rate : 0.0000;
-    }
-
-    public function processJournalEntryVat(JournalEntryLine $line): ?VatTransaction
-    {
-        if (!$line->hasVat()) {
-            return null;
+        foreach ($lines as $line) {
+            $category = $line['tax_category'] ?? self::STANDARD;
+            $summary[$category]['net'] = Money::round(($summary[$category]['net'] ?? 0) + $line['net']);
+            $summary[$category]['vat'] = Money::round(($summary[$category]['vat'] ?? 0) + $line['vat']);
         }
 
-        return VatTransaction::createFromJournalLine($line);
+        return $summary;
     }
 
-    public function getVatLiabilityForPeriod(string $period): array
+    public static function periodFor(\DateTimeInterface|string $date): string
     {
-        return VatTransaction::getVatLiabilityForPeriod($period);
+        return Carbon::parse($date)->format('Y-m');
     }
 
-    public function getVatTransactionsForPeriod(string $period): array
-    {
-        $outputVat = VatTransaction::outputVat()
-            ->byTaxPeriod($period)
-            ->with(['journalEntryLine.account', 'journalEntryLine.journalEntry'])
-            ->get()
-            ->map(function($vat) {
-                return [
-                    'id' => $vat->id,
-                    'vat_amount' => $vat->vat_amount,
-                    'vat_rate' => $vat->vat_rate,
-                    'net_amount' => $vat->net_amount,
-                    'gross_amount' => $vat->gross_amount,
-                    'tax_date' => $vat->tax_date,
-                    'reference_document' => $vat->reference_document,
-                    'account_name' => $vat->journalEntryLine->account->name,
-                    'description' => $vat->journalEntryLine->description,
-                    'status' => $vat->status,
-                ];
-            });
+    /**
+     * Record a document in the VAT register, one row per tax category.
+     *
+     * @param array<string, array{net: float, vat: float}> $byCategory
+     */
+    public function record(
+        string $direction,
+        Model $source,
+        \DateTimeInterface|string $date,
+        string $documentNumber,
+        array $byCategory,
+        ?string $counterpartyName = null,
+        ?string $counterpartyPin = null,
+        ?int $journalEntryId = null,
+        int $sign = 1,
+    ): void {
+        foreach ($byCategory as $category => $amounts) {
+            if (Money::round($amounts['net']) == 0.0 && Money::round($amounts['vat']) == 0.0) {
+                continue;
+            }
 
-        $inputVat = VatTransaction::inputVat()
-            ->byTaxPeriod($period)
-            ->with(['journalEntryLine.account', 'journalEntryLine.journalEntry'])
-            ->get()
-            ->map(function($vat) {
-                return [
-                    'id' => $vat->id,
-                    'vat_amount' => $vat->vat_amount,
-                    'vat_rate' => $vat->vat_rate,
-                    'net_amount' => $vat->net_amount,
-                    'gross_amount' => $vat->gross_amount,
-                    'tax_date' => $vat->tax_date,
-                    'reference_document' => $vat->reference_document,
-                    'account_name' => $vat->journalEntryLine->account->name,
-                    'description' => $vat->journalEntryLine->description,
-                    'status' => $vat->status,
-                ];
-            });
-
-        return [
-            'output_vat' => $outputVat,
-            'input_vat' => $inputVat,
-            'liability' => $this->getVatLiabilityForPeriod($period),
-        ];
-    }
-
-    public function updateVatTransactionsForJournalEntry(JournalEntryLine $line): void
-    {
-        // Remove existing VAT transaction if any
-        VatTransaction::where('journal_entry_line_id', $line->id)->delete();
-
-        // Create new VAT transaction if applicable
-        $this->processJournalEntryVat($line);
-    }
-
-    public function claimVatForPeriod(string $period, int $claimedBy): void
-    {
-        VatTransaction::byTaxPeriod($period)
-            ->pending()
-            ->update([
-                'status' => 'claimed',
-                'notes' => 'VAT claimed for period ' . $period,
+            // Input VAT on exempt supplies cannot be claimed; still recorded for the purchases schedule.
+            VatTransaction::create([
+                'direction' => $direction,
+                'period' => self::periodFor($date),
+                'document_date' => Carbon::parse($date)->toDateString(),
+                'document_number' => $documentNumber,
+                'source_type' => $source->getMorphClass(),
+                'source_id' => $source->getKey(),
+                'counterparty_name' => $counterpartyName,
+                'counterparty_pin' => $counterpartyPin ? strtoupper($counterpartyPin) : null,
+                'tax_category' => $category,
+                'rate' => $this->rate($category),
+                'taxable_amount' => $sign * Money::round($amounts['net']),
+                'vat_amount' => $sign * Money::round($amounts['vat']),
+                'journal_entry_id' => $journalEntryId,
+                'status' => 'open',
             ]);
+        }
     }
 
-    public function reverseVatTransaction(int $vatTransactionId, string $reason): void
+    /**
+     * Cancel a document's VAT (void / credit). Adds negative rows in the current period,
+     * because filed periods must never be altered.
+     */
+    public function reverseForSource(Model $source, \DateTimeInterface|string|null $date = null, ?string $documentNumber = null): void
     {
-        $vatTransaction = VatTransaction::findOrFail($vatTransactionId);
-        $vatTransaction->reverse();
-        $vatTransaction->update(['notes' => $reason]);
-    }
+        $date ??= now();
 
-    public function getVatSummaryForPeriod(string $period): array
-    {
-        $liability = $this->getVatLiabilityForPeriod($period);
-        
-        $totalTransactions = VatTransaction::byTaxPeriod($period)->count();
-        $pendingTransactions = VatTransaction::byTaxPeriod($period)->pending()->count();
-        $claimedTransactions = VatTransaction::byTaxPeriod($period)->claimed()->count();
+        VatTransaction::query()
+            ->where('source_type', $source->getMorphClass())
+            ->where('source_id', $source->getKey())
+            ->get()
+            ->groupBy(fn (VatTransaction $row) => $row->direction)
+            ->each(function ($rows, $direction) use ($source, $date, $documentNumber) {
+                $byCategory = [];
 
-        return [
-            'period' => $period,
-            'total_output_vat' => $liability['output_vat'],
-            'total_input_vat' => $liability['input_vat'],
-            'net_vat_payable' => $liability['net_vat_payable'],
-            'total_transactions' => $totalTransactions,
-            'pending_transactions' => $pendingTransactions,
-            'claimed_transactions' => $claimedTransactions,
-            'claim_status' => $pendingTransactions > 0 ? 'pending' : 'claimed',
-        ];
-    }
-
-    public function validateVatCalculation(array $items): array
-    {
-        $errors = [];
-        $warnings = [];
-
-        foreach ($items as $item) {
-            // Check if VAT is applicable but rate is zero
-            if ($item['vat_applicable'] && $item['vat_rate'] == 0) {
-                $warnings[] = "Item '{$item['description']}' is VAT applicable but has zero VAT rate";
-            }
-
-            // Check if VAT amount calculation is correct
-            if ($item['vat_applicable']) {
-                $expectedVat = $item['net_amount'] * $item['vat_rate'];
-                if (abs($expectedVat - $item['vat_amount']) > 0.01) {
-                    $errors[] = "VAT amount mismatch for item '{$item['description']}': expected {$expectedVat}, got {$item['vat_amount']}";
+                foreach ($rows as $row) {
+                    $byCategory[$row->tax_category]['net'] = ($byCategory[$row->tax_category]['net'] ?? 0) + (float) $row->taxable_amount;
+                    $byCategory[$row->tax_category]['vat'] = ($byCategory[$row->tax_category]['vat'] ?? 0) + (float) $row->vat_amount;
                 }
-            }
 
-            // Check if gross amount is correct
-            $expectedGross = $item['net_amount'] + $item['vat_amount'];
-            if (abs($expectedGross - $item['gross_amount']) > 0.01) {
-                $errors[] = "Gross amount mismatch for item '{$item['description']}': expected {$expectedGross}, got {$item['gross_amount']}";
-            }
-        }
+                $first = $rows->first();
 
-        return [
-            'valid' => empty($errors),
-            'errors' => $errors,
-            'warnings' => $warnings,
-        ];
-    }
-
-    public function getVatAccounts(): array
-    {
-        $outputVatAccount = Account::where('name', 'VAT Payable')->first();
-        $inputVatAccount = Account::where('name', 'VAT Receivable')->first();
-
-        return [
-            'output_vat_account' => $outputVatAccount,
-            'input_vat_account' => $inputVatAccount,
-        ];
-    }
-
-    public function generateVatReport(string $period): array
-    {
-        $summary = $this->getVatSummaryForPeriod($period);
-        $transactions = $this->getVatTransactionsForPeriod($period);
-
-        return [
-            'summary' => $summary,
-            'transactions' => $transactions,
-            'generated_at' => now()->toISOString(),
-            'generated_by' => auth()->user()?->name ?? 'System',
-        ];
-    }
-
-    public function getCurrentTaxPeriod(): string
-    {
-        return VatTransaction::generateTaxPeriod(now());
-    }
-
-    public function getTaxPeriods(int $year = null): array
-    {
-        $year = $year ?? date('Y');
-        $periods = [];
-
-        for ($quarter = 1; $quarter <= 4; $quarter++) {
-            $periods[] = $year . '-Q' . $quarter;
-        }
-
-        return $periods;
-    }
-
-    public function getVatLiabilityTrend(int $year = null): array
-    {
-        $year = $year ?? date('Y');
-        $periods = $this->getTaxPeriods($year);
-        $trend = [];
-
-        foreach ($periods as $period) {
-            $liability = $this->getVatLiabilityForPeriod($period);
-            $trend[] = [
-                'period' => $period,
-                'output_vat' => $liability['output_vat'],
-                'input_vat' => $liability['input_vat'],
-                'net_vat' => $liability['net_vat_payable'],
-            ];
-        }
-
-        return $trend;
+                $this->record(
+                    $direction, $source, $date, $documentNumber ?? ($first->document_number . '-REV'), $byCategory,
+                    $first->counterparty_name, $first->counterparty_pin, null, -1,
+                );
+            });
     }
 }

@@ -2,47 +2,45 @@
 
 namespace Tests\Feature;
 
-use Modules\Core\Models\Tenant;
-use Modules\Core\Models\User;
-use Illuminate\Foundation\Testing\RefreshDatabase;
+use App\Models\User;
+use Modules\Core\Services\TenantProvisioner;
+use Modules\CRM\Models\Customer;
 use Tests\TestCase;
 
 class TenantIsolationTest extends TestCase
 {
-    use RefreshDatabase;
+    protected ?array $tenantModules = ['Inventory', 'Finance', 'CRM'];
 
-    protected function setUp(): void
+    public function test_each_workspace_has_its_own_database(): void
     {
-        parent::setUp();
+        $provision = fn (string $slug) => tap(app(TenantProvisioner::class)->provision([
+            'name' => strtoupper($slug), 'slug' => $slug, 'owner_name' => 'Owner',
+            'owner_email' => "owner@{$slug}.test", 'owner_password' => 'secret123',
+        ]), fn ($t) => $this->createdTenants[] = $t);
 
-        $this->artisan('tenancy:install');
-        $this->artisan('migrate:fresh', ['--path' => database_path('migrations/central')]);
-    }
+        $config = ['tenancy.migration_paths' => array_values(array_filter(config('tenancy.migration_paths'),
+            fn ($p) => ! str_contains($p, '/modules/') || preg_match('#/modules/(Inventory|Finance|CRM)/#', $p)))];
+        config($config);
 
-    /** @test */
-    public function it_isolates_tenant_data_by_schema()
-    {
-        // Create two tenants
-        $tenantA = Tenant::create(['id' => 'tenant-a', 'name' => 'Tenant A']);
-        $tenantB = Tenant::create(['id' => 'tenant-b', 'name' => 'Tenant B']);
+        $suffix = substr(md5(uniqid('', true)), 0, 6);
+        $a = $provision('alpha' . $suffix);
+        $b = $provision('bravo' . $suffix);
 
-        tenancy()->initialize($tenantA);
-        $userA = User::create(['name' => 'User A', 'email' => 'user-a@test.com', 'password' => bcrypt('password')]);
-        tenancy()->end();
+        $a->run(fn () => Customer::create(['name' => 'Alpha Customer']));
+        $b->run(fn () => Customer::create(['name' => 'Bravo Customer']));
 
-        tenancy()->initialize($tenantB);
-        $userB = User::create(['name' => 'User B', 'email' => 'user-b@test.com', 'password' => bcrypt('password')]);
-        tenancy()->end();
+        $a->run(function () use ($suffix) {
+            $this->assertSame(['Alpha Customer'], Customer::query()->pluck('name')->all());
+            $this->assertSame(["owner@alpha{$suffix}.test"], User::query()->pluck('email')->all());
+            $this->assertSame('CUS-00001', Customer::query()->value('code'));
+        });
 
-        // Verify data is isolated
-        tenancy()->initialize($tenantA);
-        $this->assertDatabaseHas('users', ['email' => 'user-a@test.com']);
-        $this->assertDatabaseMissing('users', ['email' => 'user-b@test.com']);
-        tenancy()->end();
+        $b->run(function () {
+            $this->assertSame(['Bravo Customer'], Customer::query()->pluck('name')->all());
+            $this->assertSame('CUS-00001', Customer::query()->value('code'), 'Numbering is per workspace.');
+        });
 
-        tenancy()->initialize($tenantB);
-        $this->assertDatabaseHas('users', ['email' => 'user-b@test.com']);
-        $this->assertDatabaseMissing('users', ['email' => 'user-a@test.com']);
-        tenancy()->end();
+        // Central database holds no business data.
+        $this->assertFalse(\Illuminate\Support\Facades\Schema::connection('central')->hasTable('customers'));
     }
 }

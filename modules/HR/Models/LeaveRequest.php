@@ -2,39 +2,36 @@
 
 namespace Modules\HR\Models;
 
+use App\Models\User;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
-use Illuminate\Database\Eloquent\SoftDeletes;
-use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 
+/** Created and transitioned through LeaveService (balances move with the status). */
 class LeaveRequest extends Model
 {
-    use HasFactory, SoftDeletes;
+    public const STATUS_PENDING = 'pending';
+    public const STATUS_APPROVED = 'approved';
+    public const STATUS_REJECTED = 'rejected';
+    public const STATUS_CANCELLED = 'cancelled';
 
-    protected $fillable = [
-        'employee_id',
-        'leave_type_id',
-        'start_date',
-        'end_date',
-        'days_requested',
-        'reason',
-        'status',
-        'rejection_reason',
-        'approved_by',
-        'approved_at',
-        'created_by',
-        'tenant_id',
+    public const STATUSES = [
+        self::STATUS_PENDING => 'Pending',
+        self::STATUS_APPROVED => 'Approved',
+        self::STATUS_REJECTED => 'Rejected',
+        self::STATUS_CANCELLED => 'Cancelled',
     ];
+
+    protected $fillable = ['employee_id', 'leave_type_id', 'start_date', 'end_date', 'reason'];
+
+    protected $attributes = ['status' => self::STATUS_PENDING, 'days' => 0];
 
     protected $casts = [
         'start_date' => 'date',
         'end_date' => 'date',
+        'days' => 'decimal:2',
         'approved_at' => 'datetime',
-    ];
-
-    protected $hidden = [
-        'created_by',
-        'tenant_id',
+        'cancelled_at' => 'datetime',
     ];
 
     public function employee(): BelongsTo
@@ -47,58 +44,23 @@ class LeaveRequest extends Model
         return $this->belongsTo(LeaveType::class);
     }
 
-    public function approvedBy(): BelongsTo
+    public function requester(): BelongsTo
     {
-        return $this->belongsTo(Employee::class, 'approved_by');
+        return $this->belongsTo(User::class, 'requested_by');
     }
 
-    public function scopePending($query)
+    public function approver(): BelongsTo
     {
-        return $query->where('status', 'pending');
+        return $this->belongsTo(User::class, 'approved_by');
     }
 
-    public function scopeApproved($query)
+    public function scopeLive(Builder $query): Builder
     {
-        return $query->where('status', 'approved');
-    }
-
-    public function scopeRejected($query)
-    {
-        return $query->where('status', 'rejected');
-    }
-
-    public function scopeByEmployee($query, $employeeId)
-    {
-        return $query->where('employee_id', $employeeId);
-    }
-
-    public function scopeByStatus($query, $status)
-    {
-        return $query->where('status', $status);
+        return $query->whereIn('status', [self::STATUS_PENDING, self::STATUS_APPROVED]);
     }
 
     public function isPending(): bool
     {
-        return $this->status === 'pending';
-    }
-
-    public function isApproved(): bool
-    {
-        return $this->status === 'approved';
-    }
-
-    public function isRejected(): bool
-    {
-        return $this->status === 'rejected';
-    }
-
-    public function calculateDays(): int
-    {
-        return $this->start_date->diffInDays($this->end_date);
-    }
-
-    public function canBeApproved(): bool
-    {
-        return $this->isPending() && $this->days_requested <= $this->leaveType->days_allowed_per_year;
+        return $this->status === self::STATUS_PENDING;
     }
 }

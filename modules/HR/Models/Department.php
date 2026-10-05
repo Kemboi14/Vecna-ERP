@@ -2,49 +2,30 @@
 
 namespace Modules\HR\Models;
 
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
-use Illuminate\Database\Eloquent\SoftDeletes;
-use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 
 class Department extends Model
 {
-    use HasFactory, SoftDeletes;
+    protected $fillable = ['name', 'code', 'description', 'head_employee_id', 'is_active'];
 
-    protected $fillable = [
-        'name',
-        'code',
-        'description',
-        'head_id',
-        'parent_department_id',
-        'is_active',
-        'created_by',
-        'tenant_id',
-    ];
+    protected $attributes = ['is_active' => true];
 
-    protected $casts = [
-        'is_active' => 'boolean',
-    ];
+    protected $casts = ['is_active' => 'boolean'];
 
-    protected $hidden = [
-        'created_by',
-        'tenant_id',
-    ];
-
-    public function head(): BelongsTo
+    protected static function booted(): void
     {
-        return $this->belongsTo(Employee::class, 'head_id');
-    }
+        static::saving(function (Department $department) {
+            $department->code = $department->code ? strtoupper(trim($department->code)) : null;
+        });
 
-    public function parentDepartment(): BelongsTo
-    {
-        return $this->belongsTo(Department::class, 'parent_department_id');
-    }
-
-    public function childDepartments(): HasMany
-    {
-        return $this->hasMany(Department::class, 'parent_department_id');
+        static::deleting(function (Department $department) {
+            if ($department->employees()->exists()) {
+                throw new \Modules\HR\Exceptions\HRException('This department has employees. Move them to another department or deactivate it instead.');
+            }
+        });
     }
 
     public function employees(): HasMany
@@ -52,28 +33,18 @@ class Department extends Model
         return $this->hasMany(Employee::class);
     }
 
-    public function scopeActive($query)
+    public function jobTitles(): HasMany
+    {
+        return $this->hasMany(JobTitle::class);
+    }
+
+    public function head(): BelongsTo
+    {
+        return $this->belongsTo(Employee::class, 'head_employee_id');
+    }
+
+    public function scopeActive(Builder $query): Builder
     {
         return $query->where('is_active', true);
-    }
-
-    public function scopeByCode($query, $code)
-    {
-        return $query->where('code', $code);
-    }
-
-    public function scopeRootDepartments($query)
-    {
-        return $query->whereNull('parent_department_id');
-    }
-
-    public function isRoot(): bool
-    {
-        return is_null($this->parent_department_id);
-    }
-
-    public function hasChildren(): bool
-    {
-        return $this->childDepartments()->count() > 0;
     }
 }

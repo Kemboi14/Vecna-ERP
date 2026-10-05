@@ -4,30 +4,26 @@ namespace App\Filament\Pages;
 
 use Filament\Pages\Page;
 
+/** Shows which billing integrations are configured and the webhook URLs to register. */
 class BillingSettings extends Page
 {
     protected static ?string $navigationIcon = 'heroicon-o-cog-6-tooth';
 
-    protected static ?string $navigationGroup = 'SaaS Management';
+    protected static ?string $navigationGroup = 'Billing';
 
-    protected static ?string $navigationLabel = 'Billing Settings';
+    protected static ?string $navigationLabel = 'Integrations';
 
     protected static string $view = 'filament.pages.billing-settings';
 
-    public string $stripeWebhookUrl;
-
-    public string $mpesaWebhookUrl;
-
-    public bool $stripeConfigured;
-
-    public bool $mpesaConfigured;
-
-    public function mount(): void
+    public function getViewData(): array
     {
-        $this->stripeWebhookUrl = url('/webhooks/stripe');
-        $this->mpesaWebhookUrl = url('/webhooks/mpesa');
+        $secret = (string) config('vecna.billing.mpesa_callback_secret');
 
-        $this->stripeConfigured = (bool) config('services.stripe.secret') && (bool) config('services.stripe.webhook_secret');
-        $this->mpesaConfigured = (bool) config('services.mpesa.key') && (bool) config('services.mpesa.secret') && (bool) config('services.mpesa.shortcode');
+        return [
+            'stripeConfigured' => filled(config('services.stripe.secret')) && filled(config('services.stripe.webhook_secret')),
+            'mpesaConfigured' => filled(config('services.mpesa.key')) && filled(config('services.mpesa.secret')) && filled(config('services.mpesa.shortcode')) && $secret !== '',
+            'stripeWebhookUrl' => route('webhooks.stripe'),
+            'mpesaWebhookUrl' => $secret !== '' ? route('webhooks.mpesa', ['secret' => '••••' . substr($secret, -4)]) : 'Set MPESA_CALLBACK_SECRET first',
+        ];
     }
 }

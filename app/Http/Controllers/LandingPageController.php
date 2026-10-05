@@ -2,38 +2,26 @@
 
 namespace App\Http\Controllers;
 
-use Illuminate\Http\Request;
+use Illuminate\Http\RedirectResponse;
+use Illuminate\View\View;
 use Modules\Core\Models\SubscriptionPlan;
 
 class LandingPageController extends Controller
 {
-    /**
-     * Display main landing page.
-     */
-    public function index()
+    public function index(): View
     {
-        $plans = \Modules\Core\Models\SubscriptionPlan::where('is_active', true)->get();
-        return view('landing', compact('plans'));
-    }
-
-    /**
-     * Display pricing page.
-     */
-    public function pricing()
-    {
-        return response()->json([
-            'message' => 'Pricing page working!',
-            'plans' => SubscriptionPlan::where('is_active', true)->get()
+        return view('landing', [
+            'plans' => SubscriptionPlan::query()->active()->ordered()->get(),
         ]);
     }
 
-    /**
-     * Display features page.
-     */
-    public function features()
+    public function pricing(): RedirectResponse
     {
-        return response()->json([
-            'message' => 'Features page working!'
-        ]);
+        return redirect()->to(url('/') . '#pricing');
+    }
+
+    public function features(): RedirectResponse
+    {
+        return redirect()->to(url('/') . '#features');
     }
 }

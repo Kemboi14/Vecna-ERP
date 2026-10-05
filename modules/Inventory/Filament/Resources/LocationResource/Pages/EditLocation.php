@@ -3,17 +3,14 @@
 namespace Modules\Inventory\Filament\Resources\LocationResource\Pages;
 
 use Modules\Inventory\Filament\Resources\LocationResource;
-use Filament\Actions;
 use Filament\Resources\Pages\EditRecord;
 
 class EditLocation extends EditRecord
 {
     protected static string $resource = LocationResource::class;
 
-    protected function getHeaderActions(): array
+    protected function getRedirectUrl(): string
     {
-        return [
-            Actions\DeleteAction::make(),
-        ];
+        return static::getResource()::getUrl('index');
     }
 }

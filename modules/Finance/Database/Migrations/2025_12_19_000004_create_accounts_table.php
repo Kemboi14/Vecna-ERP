@@ -4,39 +4,46 @@ use Illuminate\Database\Migrations\Migration;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Support\Facades\Schema;
 
-return new class extends Migration {
+/**
+ * Chart of accounts. Balances are always derived from journal_entry_lines; there is no
+ * stored running balance that could drift out of sync.
+ */
+return new class extends Migration
+{
     public function up(): void
     {
         Schema::create('accounts', function (Blueprint $table) {
             $table->id();
-            $table->string('code')->unique(); // Chart of accounts code
+            $table->string('code', 20)->unique();
             $table->string('name');
-            $table->enum('type', ['asset', 'liability', 'equity', 'revenue', 'expense']);
-            $table->enum('subtype', [
-                // Asset subtypes
-                'current_asset', 'fixed_asset', 'inventory', 'accounts_receivable', 'cash',
-                // Liability subtypes  
-                'current_liability', 'long_term_liability', 'accounts_payable',
-                // Equity subtypes
-                'share_capital', 'retained_earnings',
-                // Revenue subtypes
-                'sales_revenue', 'service_revenue', 'other_revenue',
-                // Expense subtypes
-                'cost_of_goods_sold', 'operating_expense', 'other_expense'
-            ]);
-            $table->decimal('opening_balance', 15, 2)->default(0);
-            $table->decimal('current_balance', 15, 2)->default(0);
+            $table->string('type');    // asset, liability, equity, revenue, expense
+            $table->string('subtype'); // current_asset, cash, fixed_asset, current_liability, ..., cost_of_sales, operating_expense
+            $table->string('normal_balance', 6); // debit | credit
+            $table->foreignId('parent_id')->nullable()->constrained('accounts')->nullOnDelete();
+            $table->string('system_key')->nullable()->unique(); // e.g. "cash_on_hand", "vat_output" — used by automatic postings
+            $table->boolean('is_postable')->default(true);      // false for header (grouping) accounts
+            $table->boolean('is_cash_account')->default(false); // selectable as a payment/receipt account
+            $table->boolean('is_system')->default(false);       // protected from deletion
             $table->boolean('is_active')->default(true);
             $table->text('description')->nullable();
             $table->timestamps();
 
-            $table->index(['type', 'subtype']);
-            $table->index('is_active');
+            $table->index(['type', 'is_active']);
         });
+
+        if (Schema::getConnection()->getDriverName() !== 'sqlite') {
+            Schema::table('expense_categories', function (Blueprint $table) {
+                $table->foreign('account_id')->references('id')->on('accounts')->nullOnDelete();
+            });
+        }
     }
 
     public function down(): void
     {
+        if (Schema::getConnection()->getDriverName() !== 'sqlite') {
+            Schema::table('expense_categories', fn (Blueprint $table) => $table->dropForeign(['account_id']));
+        }
+
         Schema::dropIfExists('accounts');
     }
 };

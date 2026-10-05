@@ -6,64 +6,55 @@ use App\Models\User;
 use App\Traits\BranchAware;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
-use Illuminate\Database\Eloquent\Relations\MorphMany;
+use Modules\CRM\Models\Supplier;
 use Modules\Inventory\Models\Location;
 use Spatie\Activitylog\LogOptions;
 use Spatie\Activitylog\Traits\LogsActivity;
 
+/**
+ * Expense document. Use Modules\Finance\Services\ExpenseService for workflow transitions,
+ * which keep the ledger, VAT register and audit trail consistent.
+ */
 class Expense extends Model
 {
     use BranchAware, LogsActivity;
 
+    public const STATUS_DRAFT = 'draft';
+    public const STATUS_SUBMITTED = 'submitted';
+    public const STATUS_APPROVED = 'approved';
+    public const STATUS_REJECTED = 'rejected';
+    public const STATUS_PAID = 'paid';
+    public const STATUS_VOID = 'void';
+
+    public const STATUSES = [
+        self::STATUS_DRAFT => 'Draft',
+        self::STATUS_SUBMITTED => 'Awaiting approval',
+        self::STATUS_APPROVED => 'Approved (unpaid)',
+        self::STATUS_REJECTED => 'Rejected',
+        self::STATUS_PAID => 'Paid',
+        self::STATUS_VOID => 'Void',
+    ];
+
+    protected $attributes = ['status' => self::STATUS_DRAFT, 'tax_category' => 'exempt', 'amounts_include_vat' => true, 'vat_amount' => 0];
+
     protected $fillable = [
-        'expense_category_id',
-        'location_id',
-        'branch_id',
-        'amount',
-        'expense_date',
-        'ref_no',
-        'notes',
-        'user_id',
-        'approval_status',
-        'approved_by',
-        'approved_at',
-        'rejected_by',
-        'rejected_at',
-        'rejection_reason',
-        'paid_date',
-        'payment_method',
-        'payment_reference',
-        'bank_account',
-        'vat_amount',
-        'vat_rate',
-        'vat_applicable',
-        'net_amount',
-        'gross_amount',
-        'attachments',
-        'receipt_verified',
-        'receipt_verified_by',
-        'receipt_verified_at',
-        'cost_center',
-        'project_code',
-        'department',
-        'supplier_name',
-        'supplier_tax_id',
-        'supplier_address',
+        'number', 'expense_date', 'expense_category_id', 'account_id', 'supplier_id', 'payee_name',
+        'payee_kra_pin', 'reference', 'location_id', 'branch_id', 'description', 'tax_category',
+        'amounts_include_vat', 'net_amount', 'vat_amount', 'total_amount', 'status', 'payment_method',
+        'paid_from_account_id', 'payment_reference', 'paid_date', 'submitted_by', 'approved_by',
+        'approved_at', 'rejected_by', 'rejected_at', 'rejection_reason', 'attachments', 'notes',
+        'created_by', 'journal_entry_id', 'payment_journal_entry_id',
     ];
 
     protected $casts = [
-        'amount' => 'decimal:2',
         'expense_date' => 'date',
+        'paid_date' => 'date',
         'approved_at' => 'datetime',
         'rejected_at' => 'datetime',
-        'receipt_verified_at' => 'datetime',
-        'paid_date' => 'date',
-        'vat_amount' => 'decimal:2',
-        'vat_rate' => 'decimal:4',
-        'vat_applicable' => 'boolean',
+        'amounts_include_vat' => 'boolean',
         'net_amount' => 'decimal:2',
-        'gross_amount' => 'decimal:2',
-        'receipt_verified' => 'boolean',
+        'vat_amount' => 'decimal:2',
+        'total_amount' => 'decimal:2',
         'attachments' => 'array',
     ];
 
@@ -72,252 +63,58 @@ class Expense extends Model
         return $this->belongsTo(ExpenseCategory::class, 'expense_category_id');
     }
 
+    public function account(): BelongsTo
+    {
+        return $this->belongsTo(Account::class);
+    }
+
+    public function paidFromAccount(): BelongsTo
+    {
+        return $this->belongsTo(Account::class, 'paid_from_account_id');
+    }
+
+    public function supplier(): BelongsTo
+    {
+        return $this->belongsTo(Supplier::class);
+    }
+
     public function location(): BelongsTo
     {
         return $this->belongsTo(Location::class);
     }
 
-    public function user(): BelongsTo
+    public function creator(): BelongsTo
     {
-        return $this->belongsTo(User::class);
+        return $this->belongsTo(User::class, 'created_by');
     }
 
-    public function approvedBy(): BelongsTo
+    public function approver(): BelongsTo
     {
         return $this->belongsTo(User::class, 'approved_by');
     }
 
-    public function rejectedBy(): BelongsTo
+    public function journalEntry(): BelongsTo
     {
-        return $this->belongsTo(User::class, 'rejected_by');
+        return $this->belongsTo(JournalEntry::class);
     }
 
-    public function receiptVerifiedBy(): BelongsTo
+    public function paymentJournalEntry(): BelongsTo
     {
-        return $this->belongsTo(User::class, 'receipt_verified_by');
+        return $this->belongsTo(JournalEntry::class, 'payment_journal_entry_id');
     }
 
-    public function journalEntries(): MorphMany
+    public function isEditable(): bool
     {
-        return $this->morphMany(JournalEntry::class, 'reference');
+        return in_array($this->status, [self::STATUS_DRAFT, self::STATUS_REJECTED], true);
     }
 
-    public function scopeDraft($query)
+    public function expenseAccountId(): ?int
     {
-        return $query->where('approval_status', 'draft');
-    }
-
-    public function scopePendingApproval($query)
-    {
-        return $query->where('approval_status', 'pending_approval');
-    }
-
-    public function scopeApproved($query)
-    {
-        return $query->where('approval_status', 'approved');
-    }
-
-    public function scopeRejected($query)
-    {
-        return $query->where('approval_status', 'rejected');
-    }
-
-    public function scopePaid($query)
-    {
-        return $query->where('approval_status', 'paid');
-    }
-
-    public function scopeByDateRange($query, $startDate, $endDate)
-    {
-        return $query->where('expense_date', '>=', $startDate)
-                    ->where('expense_date', '<=', $endDate);
-    }
-
-    public function scopeByCostCenter($query, string $costCenter)
-    {
-        return $query->where('cost_center', $costCenter);
-    }
-
-    public function scopeByProject($query, string $projectCode)
-    {
-        return $query->where('project_code', $projectCode);
-    }
-
-    public function scopeUnverifiedReceipts($query)
-    {
-        return $query->where('receipt_verified', false);
-    }
-
-    public function canBeEdited(): bool
-    {
-        return in_array($this->approval_status, ['draft']);
-    }
-
-    public function canBeSubmitted(): bool
-    {
-        return in_array($this->approval_status, ['draft']);
-    }
-
-    public function canBeApproved(): bool
-    {
-        return in_array($this->approval_status, ['pending_approval']);
-    }
-
-    public function canBeRejected(): bool
-    {
-        return in_array($this->approval_status, ['pending_approval']);
-    }
-
-    public function canBePaid(): bool
-    {
-        return $this->approval_status === 'approved';
-    }
-
-    public function canBeVerified(): bool
-    {
-        return !$this->receipt_verified && $this->attachments;
-    }
-
-    public function submitForApproval(): void
-    {
-        $this->update(['approval_status' => 'pending_approval']);
-    }
-
-    public function approve(User $approvedBy): void
-    {
-        $this->update([
-            'approval_status' => 'approved',
-            'approved_by' => $approvedBy->id,
-            'approved_at' => now(),
-        ]);
-    }
-
-    public function reject(User $rejectedBy, string $reason): void
-    {
-        $this->update([
-            'approval_status' => 'rejected',
-            'rejected_by' => $rejectedBy->id,
-            'rejected_at' => now(),
-            'rejection_reason' => $reason,
-        ]);
-    }
-
-    public function markAsPaid(string $paymentMethod, string $paymentReference = null): void
-    {
-        $this->update([
-            'approval_status' => 'paid',
-            'paid_date' => now()->toDateString(),
-            'payment_method' => $paymentMethod,
-            'payment_reference' => $paymentReference,
-        ]);
-    }
-
-    public function verifyReceipt(User $verifiedBy): void
-    {
-        $this->update([
-            'receipt_verified' => true,
-            'receipt_verified_by' => $verifiedBy->id,
-            'receipt_verified_at' => now(),
-        ]);
-    }
-
-    public function calculateVat(): void
-    {
-        if (!$this->vat_applicable) {
-            $this->update([
-                'vat_amount' => 0,
-                'net_amount' => $this->amount,
-                'gross_amount' => $this->amount,
-            ]);
-            return;
-        }
-
-        $vatAmount = $this->amount * $this->vat_rate;
-        $netAmount = $this->amount;
-        $grossAmount = $this->amount + $vatAmount;
-
-        $this->update([
-            'vat_amount' => $vatAmount,
-            'net_amount' => $netAmount,
-            'gross_amount' => $grossAmount,
-        ]);
-    }
-
-    public function addAttachment(string $filePath): void
-    {
-        $attachments = $this->attachments ?? [];
-        $attachments[] = $filePath;
-        
-        $this->update(['attachments' => $attachments]);
-    }
-
-    public function removeAttachment(string $filePath): void
-    {
-        $attachments = $this->attachments ?? [];
-        $attachments = array_filter($attachments, fn($path) => $path !== $filePath);
-        
-        $this->update(['attachments' => array_values($attachments)]);
-    }
-
-    public function getFormattedAmount(): string
-    {
-        return 'KES ' . number_format($this->amount, 2);
-    }
-
-    public function getFormattedVatAmount(): string
-    {
-        return 'KES ' . number_format($this->vat_amount, 2);
-    }
-
-    public function getFormattedGrossAmount(): string
-    {
-        return 'KES ' . number_format($this->gross_amount, 2);
-    }
-
-    public function getTaxDescription(): string
-    {
-        if (!$this->vat_applicable) {
-            return 'VAT Exempt';
-        }
-        
-        return 'VAT @ ' . ($this->vat_rate * 100) . '%';
-    }
-
-    public function getStatusDescription(): string
-    {
-        return match($this->approval_status) {
-            'draft' => 'Draft',
-            'pending_approval' => 'Pending Approval',
-            'approved' => 'Approved',
-            'rejected' => 'Rejected',
-            'paid' => 'Paid',
-            default => ucfirst($this->approval_status),
-        };
+        return $this->account_id ?: $this->category?->account_id;
     }
 
     public function getActivitylogOptions(): LogOptions
     {
-        return LogOptions::defaults()
-            ->logFillable()
-            ->logOnlyDirty();
-    }
-
-    protected static function booted()
-    {
-        static::created(function ($expense) {
-            // Create journal entry when expense is approved
-            if ($expense->approval_status === 'approved') {
-                JournalEntry::createForExpense($expense);
-            }
-        });
-
-        static::updated(function ($expense) {
-            // Create journal entry when expense becomes approved
-            if ($expense->wasChanged('approval_status') && 
-                $expense->approval_status === 'approved' && 
-                $expense->getOriginal('approval_status') !== 'approved') {
-                JournalEntry::createForExpense($expense);
-            }
-        });
+        return LogOptions::defaults()->logFillable()->logOnlyDirty()->dontSubmitEmptyLogs();
     }
 }

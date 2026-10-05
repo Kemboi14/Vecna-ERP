@@ -1,3 +1,5 @@
+> **Historical design note.** This document predates the October 2026 rebuild and does not describe the current system. See README.md and SYSTEM_ARCHITECTURE.md.
+
 # Vecna ERP - Implementation Summary
 
 ## 🎯 Project Overview

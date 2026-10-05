@@ -3,57 +3,42 @@
 namespace Modules\Finance\Filament\Widgets;
 
 use Filament\Widgets\ChartWidget;
-use Modules\Finance\Models\Transaction;
-use Illuminate\Support\Facades\DB;
-use Carbon\Carbon;
+use Modules\Finance\Services\FinancialReportingService;
 
+/** Revenue vs expenses for the last six months, from the ledger. */
 class FinanceChart extends ChartWidget
 {
-    protected static ?string $heading = 'Revenue vs Expenses (Last 30 Days)';
+    use VisibleToFinance;
 
-    protected static ?string $maxHeight = '300px';
+    protected static ?int $sort = 13;
+    protected static ?string $heading = 'Revenue vs expenses (6 months)';
+    protected static ?string $maxHeight = '260px';
 
     protected function getData(): array
     {
-        $days = [];
-        $revenue = [];
-        $expenses = [];
+        $reports = app(FinancialReportingService::class);
+        $labels = $revenue = $expenses = [];
 
-        for ($i = 29; $i >= 0; $i--) {
-            $date = Carbon::now()->subDays($i)->toDateString();
-            $days[] = Carbon::now()->subDays($i)->format('M d');
-
-            $data = Transaction::whereDate('transaction_date', $date)
-                ->select(
-                    DB::raw("SUM(CASE WHEN type = 'credit' THEN amount ELSE 0 END) as rev"),
-                    DB::raw("SUM(CASE WHEN type = 'debit' THEN amount ELSE 0 END) as exp")
-                )->first();
-
-            $revenue[] = (float) $data->rev;
-            $expenses[] = (float) $data->exp;
+        for ($i = 5; $i >= 0; $i--) {
+            $start = today()->startOfMonth()->subMonthsNoOverflow($i);
+            $end = $i === 0 ? today() : $start->copy()->endOfMonth();
+            $summary = $reports->summary($start, $end);
+            $labels[] = $start->format('M Y');
+            $revenue[] = $summary['total_revenue'];
+            $expenses[] = $summary['total_expenses'];
         }
 
         return [
             'datasets' => [
-                [
-                    'label' => 'Revenue',
-                    'data' => $revenue,
-                    'borderColor' => '#10b981',
-                    'backgroundColor' => 'rgba(16, 185, 129, 0.1)',
-                ],
-                [
-                    'label' => 'Expenses',
-                    'data' => $expenses,
-                    'borderColor' => '#ef4444',
-                    'backgroundColor' => 'rgba(239, 68, 68, 0.1)',
-                ],
+                ['label' => 'Revenue', 'data' => $revenue, 'backgroundColor' => '#10b981'],
+                ['label' => 'Expenses', 'data' => $expenses, 'backgroundColor' => '#f43f5e'],
             ],
-            'labels' => $days,
+            'labels' => $labels,
         ];
     }
 
     protected function getType(): string
     {
-        return 'line';
+        return 'bar';
     }
 }

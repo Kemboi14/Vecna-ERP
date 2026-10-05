@@ -6,32 +6,27 @@ use Illuminate\Database\Migrations\Migration;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Support\Facades\Schema;
 
-class CreateTenantsTable extends Migration
+/**
+ * Central: one row per customer organisation (tenant).
+ * The plan foreign key is added once subscription_plans exists
+ * (see 2025_12_19_110000_add_subscription_state_to_tenants_table).
+ */
+return new class extends Migration
 {
-    /**
-     * Run the migrations.
-     *
-     * @return void
-     */
     public function up(): void
     {
         Schema::create('tenants', function (Blueprint $table) {
             $table->string('id')->primary();
-            $table->string('name')->nullable();
-            $table->foreignId('plan_id')->nullable()->constrained('subscription_plans');
+            $table->string('name');
+            $table->unsignedBigInteger('plan_id')->nullable()->index();
             $table->boolean('is_active')->default(true);
             $table->timestamps();
             $table->json('data')->nullable();
         });
     }
 
-    /**
-     * Reverse the migrations.
-     *
-     * @return void
-     */
     public function down(): void
     {
         Schema::dropIfExists('tenants');
     }
-}
+};

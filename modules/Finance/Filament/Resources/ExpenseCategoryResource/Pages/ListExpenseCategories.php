@@ -2,9 +2,9 @@
 
 namespace Modules\Finance\Filament\Resources\ExpenseCategoryResource\Pages;
 
-use Modules\Finance\Filament\Resources\ExpenseCategoryResource;
 use Filament\Actions;
 use Filament\Resources\Pages\ListRecords;
+use Modules\Finance\Filament\Resources\ExpenseCategoryResource;
 
 class ListExpenseCategories extends ListRecords
 {
@@ -12,8 +12,6 @@ class ListExpenseCategories extends ListRecords
 
     protected function getHeaderActions(): array
     {
-        return [
-            Actions\CreateAction::make(),
-        ];
+        return [Actions\CreateAction::make()];
     }
 }

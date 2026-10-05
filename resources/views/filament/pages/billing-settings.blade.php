@@ -1,31 +1,18 @@
 <x-filament-panels::page>
-    <div class="space-y-6">
-        <div class="rounded-xl border border-gray-200 bg-white p-6">
-            <div class="text-lg font-semibold">Webhook Endpoints</div>
-            <div class="mt-4 grid gap-4">
-                <div>
-                    <div class="text-sm font-medium text-gray-700">Stripe</div>
-                    <div class="mt-1 font-mono text-sm text-gray-900">{{ $this->stripeWebhookUrl }}</div>
-                    <div class="mt-1 text-sm {{ $this->stripeConfigured ? 'text-green-600' : 'text-red-600' }}">
-                        {{ $this->stripeConfigured ? 'Configured' : 'Missing STRIPE_SECRET and/or STRIPE_WEBHOOK_SECRET' }}
-                    </div>
-                </div>
-
-                <div>
-                    <div class="text-sm font-medium text-gray-700">M-Pesa</div>
-                    <div class="mt-1 font-mono text-sm text-gray-900">{{ $this->mpesaWebhookUrl }}</div>
-                    <div class="mt-1 text-sm {{ $this->mpesaConfigured ? 'text-green-600' : 'text-red-600' }}">
-                        {{ $this->mpesaConfigured ? 'Configured' : 'Missing MPESA_CONSUMER_KEY / MPESA_CONSUMER_SECRET / MPESA_SHORTCODE' }}
-                    </div>
-                </div>
-            </div>
-        </div>
-
-        <div class="rounded-xl border border-gray-200 bg-white p-6">
-            <div class="text-lg font-semibold">Notes</div>
-            <div class="mt-2 text-sm text-gray-700">
-                Webhook routes are CSRF-exempt and intended for server-to-server callbacks.
-            </div>
-        </div>
+    <div class="grid gap-6 md:grid-cols-2">
+        <x-filament::section>
+            <x-slot name="heading">M-Pesa (Daraja STK Push)</x-slot>
+            <x-filament::badge :color="$mpesaConfigured ? 'success' : 'danger'">{{ $mpesaConfigured ? 'Configured' : 'Not configured' }}</x-filament::badge>
+            <p class="mt-3 text-sm">Callback URL (generated automatically for each payment):</p>
+            <code class="mt-1 block break-all text-xs">{{ $mpesaWebhookUrl }}</code>
+            <p class="mt-3 text-sm text-gray-500">Set MPESA_ENV, MPESA_CONSUMER_KEY, MPESA_CONSUMER_SECRET, MPESA_SHORTCODE, MPESA_PASSKEY and MPESA_CALLBACK_SECRET in .env.</p>
+        </x-filament::section>
+        <x-filament::section>
+            <x-slot name="heading">Stripe (cards)</x-slot>
+            <x-filament::badge :color="$stripeConfigured ? 'success' : 'gray'">{{ $stripeConfigured ? 'Configured' : 'Optional · not configured' }}</x-filament::badge>
+            <p class="mt-3 text-sm">Webhook endpoint to add in the Stripe dashboard:</p>
+            <code class="mt-1 block break-all text-xs">{{ $stripeWebhookUrl }}</code>
+            <p class="mt-3 text-sm text-gray-500">Events: checkout.session.completed, invoice.paid, invoice.payment_failed, customer.subscription.deleted. Set STRIPE_KEY, STRIPE_SECRET and STRIPE_WEBHOOK_SECRET.</p>
+        </x-filament::section>
     </div>
 </x-filament-panels::page>

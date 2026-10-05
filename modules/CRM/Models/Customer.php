@@ -2,149 +2,108 @@
 
 namespace Modules\CRM\Models;
 
+use App\Models\User;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
-use Illuminate\Database\Eloquent\SoftDeletes;
-use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
-use Illuminate\Database\Eloquent\Relations\HasMany;
+use Illuminate\Database\Eloquent\SoftDeletes;
+use Modules\Core\Services\DocumentNumber;
+use Modules\Finance\Models\JournalEntry;
+use Modules\Finance\Models\JournalEntryLine;
+use Spatie\Activitylog\LogOptions;
+use Spatie\Activitylog\Traits\LogsActivity;
 
+/**
+ * Customer master. The amount owed is the customer's sub-ledger balance on the
+ * Accounts Receivable account (journal lines tagged with this customer as party).
+ */
 class Customer extends Model
 {
-    use HasFactory, SoftDeletes;
+    use SoftDeletes, LogsActivity;
+
+    public const TYPES = [
+        'individual' => 'Individual',
+        'business' => 'Business',
+        'government' => 'Government',
+        'ngo' => 'NGO / non-profit',
+    ];
 
     protected $fillable = [
-        'customer_code',
-        'company_name',
-        'contact_person',
-        'email',
-        'phone',
-        'mobile',
-        'address',
-        'city',
-        'postal_code',
-        'country',
-        'industry',
-        'customer_type',
-        'status',
-        'credit_limit',
-        'last_contact_date',
-        'notes',
-        'social_media',
-        'custom_fields',
-        'assigned_to',
-        'created_by',
-        'tenant_id',
+        'code', 'type', 'name', 'contact_person', 'email', 'phone', 'kra_pin', 'address', 'city',
+        'country', 'credit_limit', 'payment_terms_days', 'is_active', 'notes', 'assigned_to', 'created_by',
     ];
 
     protected $casts = [
         'credit_limit' => 'decimal:2',
-        'last_contact_date' => 'date',
-        'social_media' => 'array',
-        'custom_fields' => 'array',
+        'payment_terms_days' => 'integer',
+        'is_active' => 'boolean',
     ];
 
-    protected $hidden = [
-        'created_by',
-        'tenant_id',
-    ];
-
-    public function assignedTo(): BelongsTo
+    protected static function booted(): void
     {
-        return $this->belongsTo(\App\Models\User::class, 'assigned_to');
+        static::creating(function (Customer $customer) {
+            $customer->code ??= DocumentNumber::code('CUS');
+            $customer->created_by ??= auth()->id();
+        });
+
+        static::saving(function (Customer $customer) {
+            $customer->kra_pin = filled($customer->kra_pin) ? strtoupper(trim($customer->kra_pin)) : null;
+            $customer->email = filled($customer->email) ? strtolower(trim($customer->email)) : null;
+        });
     }
 
-    public function createdBy(): BelongsTo
+    public function assignee(): BelongsTo
     {
-        return $this->belongsTo(\App\Models\User::class, 'created_by');
+        return $this->belongsTo(User::class, 'assigned_to');
     }
 
-    public function leads(): HasMany
+    public function scopeActive(Builder $query): Builder
     {
-        return $this->hasMany(Lead::class);
+        return $query->where('is_active', true);
     }
 
-    public function salesPipelines(): HasMany
+    /** Amount the customer owes (positive) or has in credit (negative). */
+    public function balance(?string $asOf = null): float
     {
-        return $this->hasMany(SalesPipeline::class);
+        return self::partyBalance($this, ['accounts_receivable', 'customer_deposits'], $asOf, debitPositive: true);
     }
 
-    public function purchaseOrders(): HasMany
+    public function availableCredit(): ?float
     {
-        return $this->hasMany(PurchaseOrder::class);
+        return $this->credit_limit === null ? null : round((float) $this->credit_limit - $this->balance(), 2);
     }
 
-    public function scopeActive($query)
+    public function termsDays(): int
     {
-        return $query->where('status', 'active');
+        return $this->payment_terms_days ?? (int) app(\Modules\Core\Services\Settings::class)->get('sales.invoice_terms_days', 30);
     }
 
-    public function scopeByType($query, $type)
+    /**
+     * Sub-ledger balance of a party over one or more control accounts.
+     *
+     * @internal shared by Customer and Supplier
+     * @param list<string> $systemKeys
+     */
+    public static function partyBalance(Model $party, array $systemKeys, ?string $asOf, bool $debitPositive): float
     {
-        return $query->where('customer_type', $type);
+        $query = JournalEntryLine::query()
+            ->where('party_type', $party->getMorphClass())
+            ->where('party_id', $party->getKey())
+            ->whereHas('account', fn (Builder $q) => $q->whereIn('system_key', $systemKeys))
+            ->whereHas('journalEntry', function (Builder $q) use ($asOf) {
+                $q->whereIn('status', [JournalEntry::STATUS_POSTED, JournalEntry::STATUS_REVERSED]);
+                $asOf && $q->whereDate('entry_date', '<=', $asOf);
+            });
+
+        $debit = (float) (clone $query)->sum('debit');
+        $credit = (float) (clone $query)->sum('credit');
+
+        return round($debitPositive ? $debit - $credit : $credit - $debit, 2);
     }
 
-    public function scopeByStatus($query, $status)
+    public function getActivitylogOptions(): LogOptions
     {
-        return $query->where('status', $status);
-    }
-
-    public function scopeByIndustry($query, $industry)
-    {
-        return $query->where('industry', $industry);
-    }
-
-    public function getFullNameAttribute(): string
-    {
-        return $this->company_name ?? $this->contact_person;
-    }
-
-    public function isActive(): bool
-    {
-        return $this->status === 'active';
-    }
-
-    public function isLead(): bool
-    {
-        return $this->status === 'lead';
-    }
-
-    public function isProspect(): bool
-    {
-        return $this->status === 'prospect';
-    }
-
-    public function updateLastContactDate(): void
-    {
-        $this->update(['last_contact_date' => now()]);
-    }
-
-    public function calculateCustomerScore(): int
-    {
-        $score = 0;
-        
-        // Base score for status
-        switch ($this->status) {
-            case 'active':
-                $score += 50;
-                break;
-            case 'prospect':
-                $score += 30;
-                break;
-            case 'lead':
-                $score += 10;
-                break;
-        }
-
-        // Credit limit bonus
-        if ($this->credit_limit > 0) {
-            $score += min(20, $this->credit_limit / 10000);
-        }
-
-        // Recent contact bonus
-        if ($this->last_contact_date && $this->last_contact_date->diffInDays(now()) <= 30) {
-            $score += 10;
-        }
-
-        return min(100, $score);
+        return LogOptions::defaults()->logOnly(['name', 'kra_pin', 'credit_limit', 'payment_terms_days', 'is_active'])
+            ->logOnlyDirty()->dontSubmitEmptyLogs();
     }
 }

@@ -2,72 +2,31 @@
 
 namespace Modules\Inventory\Services;
 
-use Modules\Inventory\Models\Product;
-use Modules\Inventory\Models\Stock;
 use Illuminate\Support\Collection;
+use Modules\Inventory\Models\Product;
 
 class StockAlertService
 {
-    public function getLowStockProducts(): Collection
+    /** Active stock items at or below their reorder level, with on-hand and suggested order quantities. */
+    public function lowStock(int $limit = 50): Collection
     {
-        return Product::with(['stocks.location'])
-            ->whereHas('stocks', function ($query) {
-                $query->where('quantity', '<=', \DB::raw('products.alert_quantity'));
-            })
-            ->where('alert_quantity', '>', 0)
+        return Product::query()->active()->lowStock()
+            ->withSum('stocks as on_hand', 'quantity')
+            ->orderBy('name')
+            ->limit($limit)
             ->get()
-            ->map(function ($product) {
-                $lowStockLocations = $product->stocks->filter(function ($stock) {
-                    return $stock->quantity <= $product->alert_quantity;
-                });
-
-                return [
-                    'product' => $product,
-                    'low_stock_locations' => $lowStockLocations,
-                ];
-            });
+            ->map(fn (Product $product) => [
+                'product' => $product,
+                'on_hand' => (float) $product->on_hand,
+                'reorder_level' => (float) $product->reorder_level,
+                'suggested_order' => max((float) $product->reorder_quantity, (float) $product->reorder_level - (float) $product->on_hand),
+            ]);
     }
 
-    public function getOutOfStockProducts(): Collection
+    public function outOfStockCount(): int
     {
-        return Product::with(['stocks.location'])
-            ->whereHas('stocks', function ($query) {
-                $query->where('quantity', '<=', 0);
-            })
-            ->get()
-            ->map(function ($product) {
-                $outOfStockLocations = $product->stocks->filter(function ($stock) {
-                    return $stock->quantity <= 0;
-                });
-
-                return [
-                    'product' => $product,
-                    'out_of_stock_locations' => $outOfStockLocations,
-                ];
-            });
-    }
-
-    public function checkProductStockLevel(Product $product, int $locationId): array
-    {
-        $stock = Stock::where('product_id', $product->id)
-            ->where('location_id', $locationId)
-            ->first();
-
-        if (!$stock) {
-            return ['status' => 'no_stock', 'message' => 'No stock record found'];
-        }
-
-        if ($stock->quantity <= 0) {
-            return ['status' => 'out_of_stock', 'message' => 'Out of stock'];
-        }
-
-        if ($stock->quantity <= $product->alert_quantity) {
-            return [
-                'status' => 'low_stock', 
-                'message' => "Low stock: {$stock->quantity} remaining (alert at {$product->alert_quantity})"
-            ];
-        }
-
-        return ['status' => 'sufficient', 'message' => 'Stock level sufficient'];
+        return Product::query()->active()->stockItems()
+            ->whereRaw('(select coalesce(sum(quantity), 0) from stocks where stocks.product_id = products.id) <= 0')
+            ->count();
     }
 }

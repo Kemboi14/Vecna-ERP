@@ -3,7 +3,6 @@
 namespace Modules\Inventory\Filament\Resources\LocationResource\Pages;
 
 use Modules\Inventory\Filament\Resources\LocationResource;
-use Filament\Actions;
 use Filament\Resources\Pages\ListRecords;
 
 class ListLocations extends ListRecords
@@ -13,7 +12,7 @@ class ListLocations extends ListRecords
     protected function getHeaderActions(): array
     {
         return [
-            Actions\CreateAction::make(),
+            \Filament\Actions\CreateAction::make(),
         ];
     }
 }

@@ -2,141 +2,71 @@
 
 namespace Tests\Feature;
 
-use Tests\TestCase;
-use Modules\CRM\Services\CRMService;
 use Modules\CRM\Models\Customer;
 use Modules\CRM\Models\Lead;
 use Modules\CRM\Models\Supplier;
-use Modules\CRM\Models\PurchaseOrder;
-use Carbon\Carbon;
+use Modules\Finance\Services\PostingService;
+use Tests\TestCase;
 
 class CRMTest extends TestCase
 {
-    protected CRMService $crmService;
+    protected ?array $tenantModules = ['Inventory', 'Finance', 'CRM'];
 
-    protected function setUp(): void
+    public function test_customer_codes_pins_and_ledger_balance(): void
     {
-        parent::setUp();
-        $this->crmService = app(CRMService::class);
-        
-        // Create a test tenant for multi-tenant functionality
-        $this->tenant = \App\Models\Tenant::factory()->create();
-        tenant()->forget(); // Clear any cached tenant
-        
-        // Create a test user for foreign key constraints
-        $this->user = \App\Models\User::factory()->create();
-        $this->actingAs($this->user);
-        
-        // Set the tenant context
-        tenancy()->initialize($this->tenant);
-    }
+        $this->enterTenant();
 
-    public function test_can_create_customer()
-    {
-        $customerData = [
-            'company_name' => 'Test Company Ltd',
-            'contact_person' => 'John Doe',
-            'email' => 'john@testcompany.com',
-            'phone' => '+254712345678',
-            'address' => '123 Test Street',
-            'city' => 'Nairobi',
-            'customer_type' => 'business',
-        ];
+        $customer = Customer::create(['name' => 'Kamau Hardware', 'kra_pin' => 'p051234567x', 'email' => 'INFO@Kamau.test', 'credit_limit' => 50000]);
+        $other = Customer::create(['name' => 'Other']);
 
-        $customer = $this->crmService->createCustomer($customerData);
+        $this->assertSame('CUS-00001', $customer->code);
+        $this->assertSame('CUS-00002', $other->code);
+        $this->assertSame('P051234567X', $customer->kra_pin);
+        $this->assertSame('info@kamau.test', $customer->email);
 
-        $this->assertInstanceOf(Customer::class, $customer);
-        $this->assertEquals('Test Company Ltd', $customer->company_name);
-        $this->assertStringStartsWith('CUST', $customer->customer_code);
-    }
-
-    public function test_can_create_lead()
-    {
-        $leadData = [
-            'first_name' => 'Jane',
-            'last_name' => 'Smith',
-            'email' => 'jane.smith@example.com',
-            'source' => 'website',
-        ];
-
-        $lead = $this->crmService->createLead($leadData);
-
-        $this->assertInstanceOf(Lead::class, $lead);
-        $this->assertEquals('Jane Smith', $lead->full_name);
-        $this->assertStringStartsWith('LEAD', $lead->lead_number);
-    }
-
-    public function test_can_create_supplier()
-    {
-        $supplierData = [
-            'company_name' => 'Supplier Ltd',
-            'contact_person' => 'Supplier Contact',
-            'email' => 'info@supplier.com',
-            'supplier_type' => 'goods',
-        ];
-
-        $supplier = $this->crmService->createSupplier($supplierData);
-
-        $this->assertInstanceOf(Supplier::class, $supplier);
-        $this->assertEquals('Supplier Ltd', $supplier->company_name);
-        $this->assertStringStartsWith('SUP', $supplier->supplier_code);
-    }
-
-    public function test_can_create_purchase_order()
-    {
-        $supplier = Supplier::create([
-            'company_name' => 'Test Supplier',
-            'supplier_code' => 'SUP00001',
+        $posting = app(PostingService::class);
+        $posting->post(today(), 'Opening balance', [
+            ['account' => 'accounts_receivable', 'debit' => 12000, 'party' => $customer],
+            ['account' => 'opening_balance_equity', 'credit' => 12000],
+        ]);
+        $posting->post(today(), 'Payment', [
+            ['account' => 'cash_on_hand', 'debit' => 2000],
+            ['account' => 'accounts_receivable', 'credit' => 2000, 'party' => $customer],
         ]);
 
-        $purchaseOrderData = [
-            'supplier_id' => $supplier->id,
-            'total_amount' => 150000,
-        ];
-
-        $purchaseOrder = $this->crmService->createPurchaseOrder($purchaseOrderData);
-
-        $this->assertInstanceOf(PurchaseOrder::class, $purchaseOrder);
-        $this->assertEquals($supplier->id, $purchaseOrder->supplier_id);
-        $this->assertStringStartsWith('PO', $purchaseOrder->order_number);
+        $this->assertEqualsWithDelta(10000, $customer->balance(), 0.001);
+        $this->assertEqualsWithDelta(40000, $customer->availableCredit(), 0.001);
+        $this->assertEqualsWithDelta(0, $other->balance(), 0.001);
+        $this->assertSame(30, $customer->termsDays());
     }
 
-    public function test_customer_model_scopes()
+    public function test_supplier_balance_is_what_we_owe(): void
     {
-        Customer::create(['company_name' => 'Active Customer', 'status' => 'active']);
-        Customer::create(['company_name' => 'Inactive Customer', 'status' => 'inactive']);
+        $this->enterTenant();
+        $supplier = Supplier::create(['name' => 'Bidco Distributors']);
 
-        $activeCustomers = Customer::active()->get();
-        $this->assertEquals(1, $activeCustomers->count());
-        $this->assertEquals('Active Customer', $activeCustomers->first()->company_name);
-    }
-
-    public function test_lead_scoring()
-    {
-        $lead = Lead::create([
-            'first_name' => 'Qualified Lead',
-            'source' => 'referral',
-            'estimated_value' => 500000,
-            'status' => 'qualified',
+        app(PostingService::class)->post(today(), 'Bill', [
+            ['account' => 'general_expense', 'debit' => 5000],
+            ['account' => 'accounts_payable', 'credit' => 5000, 'party' => $supplier],
         ]);
 
-        $score = $lead->calculateLeadScore();
-        $this->assertIsInt($score);
-        $this->assertGreaterThan(0, $score);
-        $this->assertLessThanOrEqual(100, $score);
+        $this->assertSame('SUP-00001', $supplier->code);
+        $this->assertEqualsWithDelta(5000, $supplier->balance(), 0.001);
     }
 
-    public function test_supplier_scoring()
+    public function test_lead_converts_to_a_customer_once(): void
     {
-        $supplier = Supplier::create([
-            'company_name' => 'Top Supplier',
-            'status' => 'active',
-            'rating' => 4.5,
-        ]);
+        $this->enterTenant();
+        $lead = Lead::create(['name' => 'Wanjiru Mwangi', 'company_name' => 'Mwangi Traders', 'phone' => '0722000000']);
 
-        $score = $supplier->calculateSupplierScore();
-        $this->assertIsInt($score);
-        $this->assertGreaterThan(0, $score);
-        $this->assertLessThanOrEqual(100, $score);
+        $customer = $lead->convert();
+        $again = $lead->fresh()->convert();
+
+        $this->assertSame('LEAD-00001', $lead->number);
+        $this->assertSame('Mwangi Traders', $customer->name);
+        $this->assertSame('Wanjiru Mwangi', $customer->contact_person);
+        $this->assertSame('won', $lead->fresh()->status);
+        $this->assertTrue($customer->is($again));
+        $this->assertSame(1, Customer::query()->count());
     }
 }

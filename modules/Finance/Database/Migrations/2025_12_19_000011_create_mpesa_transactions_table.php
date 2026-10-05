@@ -4,44 +4,35 @@ use Illuminate\Database\Migrations\Migration;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Support\Facades\Schema;
 
-return new class extends Migration {
+/**
+ * Customer M-Pesa payments received on the tenant's paybill / till (C2B confirmations,
+ * STK Push results or manual entries). Each is matched to a POS sale or an invoice receipt.
+ */
+return new class extends Migration
+{
     public function up(): void
     {
         Schema::create('mpesa_transactions', function (Blueprint $table) {
             $table->id();
-            $table->string('transaction_id')->unique(); // M-Pesa transaction ID
-            $table->string('originator_conversation_id')->nullable();
-            $table->string('conversation_id')->nullable();
-            $table->string('third_party_trans_id')->nullable();
-            $table->string('transaction_type'); // C2B, B2C, B2B, etc.
-            $table->string('phone_number');
-            $table->string('full_name')->nullable();
+            $table->string('trans_id')->unique();      // M-Pesa receipt code, e.g. SGR7AB12CD
+            $table->string('transaction_type')->nullable(); // Pay Bill, Buy Goods, STK
             $table->decimal('amount', 15, 2);
-            $table->decimal('transaction_fee', 8, 2)->default(0);
-            $table->decimal('net_amount', 15, 2); // Amount after fees
-            $table->string('business_shortcode');
-            $table->string('account_reference')->nullable(); // Our reference
-            $table->string('transaction_reference')->nullable(); // Customer reference
-            $table->dateTime('transaction_date');
-            $table->enum('status', ['pending', 'completed', 'failed', 'reversed'])->default('pending');
-            $table->enum('reconciliation_status', ['unmatched', 'matched', 'partially_matched', 'reconciled'])->default('unmatched');
-            
-            // Link to our system records
-            $table->string('reference_type')->nullable(); // Sale, Expense, etc.
-            $table->unsignedBigInteger('reference_id')->nullable();
-            
-            // Additional metadata
-            $table->json('metadata')->nullable(); // Store additional M-Pesa response data
+            $table->string('shortcode')->nullable();
+            $table->string('bill_ref_number')->nullable(); // account number entered by the customer
+            $table->string('msisdn')->nullable();          // may be masked/hashed by Safaricom
+            $table->string('payer_name')->nullable();
+            $table->timestamp('transaction_time');
+            $table->string('source')->default('c2b');      // c2b, stk, manual
+            $table->string('status')->default('unmatched'); // unmatched, matched, ignored
+            $table->nullableMorphs('matched');            // Sale / CustomerPayment it settles
+            $table->timestamp('matched_at')->nullable();
+            $table->unsignedBigInteger('matched_by')->nullable();
             $table->text('notes')->nullable();
-            $table->foreignId('reconciled_by')->nullable()->constrained('users');
-            $table->timestamp('reconciled_at')->nullable();
-            $table->foreignId('created_by')->constrained('users');
+            $table->json('payload')->nullable();
             $table->timestamps();
 
-            $table->index(['transaction_date', 'status']);
-            $table->index(['business_shortcode', 'status']);
-            $table->index(['reconciliation_status', 'reconciled_at']);
-            $table->index(['reference_type', 'reference_id']);
+            $table->index(['status', 'transaction_time']);
+            $table->index('bill_ref_number');
         });
     }
 

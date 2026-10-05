@@ -1,28 +1,19 @@
-import './bootstrap';
 import '../css/app.css';
 
-// Simple JavaScript for the landing page
-document.addEventListener('DOMContentLoaded', function() {
-    // Mobile menu toggle
-    const mobileMenuButton = document.querySelector('[onclick="toggleMobileMenu()"]');
-    if (mobileMenuButton) {
-        mobileMenuButton.onclick = function() {
-            const menu = document.getElementById('mobile-menu');
-            if (menu) {
-                menu.classList.toggle('hidden');
-            }
-        };
-    }
+// Landing page behaviour: mobile menu and smooth in-page scrolling.
+document.addEventListener('DOMContentLoaded', () => {
+    const menuButton = document.querySelector('[data-mobile-menu-toggle]');
+    const menu = document.getElementById('mobile-menu');
 
-    // Smooth scrolling for anchor links
-    document.querySelectorAll('a[href^="#"]').forEach(anchor => {
-        anchor.addEventListener('click', function (e) {
-            e.preventDefault();
-            const target = document.querySelector(this.getAttribute('href'));
+    menuButton?.addEventListener('click', () => menu?.classList.toggle('hidden'));
+
+    document.querySelectorAll('a[href^="#"]').forEach((anchor) => {
+        anchor.addEventListener('click', (event) => {
+            const target = document.querySelector(anchor.getAttribute('href'));
+
             if (target) {
-                target.scrollIntoView({
-                    behavior: 'smooth'
-                });
+                event.preventDefault();
+                target.scrollIntoView({ behavior: 'smooth' });
             }
         });
     });

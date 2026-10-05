@@ -2,279 +2,349 @@
 
 namespace Modules\HR\Services;
 
+use App\Models\User;
+use Carbon\CarbonImmutable;
+use Carbon\CarbonInterface;
+use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\DB;
+use Modules\Core\Services\Settings;
+use Modules\Finance\Services\AuditService;
+use Modules\HR\Exceptions\HRException;
 use Modules\HR\Models\Employee;
+use Modules\HR\Models\LeaveBalance;
 use Modules\HR\Models\LeaveRequest;
 use Modules\HR\Models\LeaveType;
-use Carbon\Carbon;
-use Illuminate\Support\Facades\DB;
+use Modules\HR\Support\KenyaHolidays;
 
+/**
+ * Leave entitlements, requests and balances.
+ *
+ * Entitlement rules:
+ *  - Accruing types (annual leave) earn `monthly_accrual` days (1.75) for every month of
+ *    service in the year. A month counts when the employee was in service on its 15th.
+ *    Requests are checked against what has accrued up to the end of the month in which
+ *    the leave ends, unless setting `hr.leave_allow_advance` is true (then the full-year
+ *    pro-rata entitlement may be used).
+ *  - Other types get `days_per_year` each year (0 when restricted to the other gender).
+ *  - Unused carry-forward-able leave moves to the next year capped by
+ *    setting `hr.leave_carry_forward_max` (default 5 days).
+ */
 class LeaveService
 {
-    public function requestLeave(array $data): LeaveRequest
+    public function __construct(protected Settings $settings, protected AuditService $audit)
     {
-        $employee = Employee::findOrFail($data['employee_id']);
-        $leaveType = LeaveType::findOrFail($data['leave_type_id']);
-
-        // Validate leave balance
-        $validation = $this->validateLeaveRequest($employee, $leaveType, $data);
-        if (!$validation['is_valid']) {
-            throw new \InvalidArgumentException(implode(', ', $validation['errors']));
-        }
-
-        $daysRequested = $this->calculateLeaveDays($data['start_date'], $data['end_date']);
-
-        return LeaveRequest::create([
-            'employee_id' => $data['employee_id'],
-            'leave_type_id' => $data['leave_type_id'],
-            'start_date' => $data['start_date'],
-            'end_date' => $data['end_date'],
-            'days_requested' => $daysRequested,
-            'reason' => $data['reason'] ?? null,
-            'status' => 'pending',
-            'created_by' => auth()->id(),
-            'tenant_id' => tenant()?->id,
-        ]);
     }
 
-    public function approveLeaveRequest(int $leaveRequestId, array $data): LeaveRequest
+    /** Days a leave of this type consumes between two dates (inclusive). */
+    public function countDays(LeaveType $type, CarbonInterface|string $start, CarbonInterface|string $end): float
     {
-        $leaveRequest = LeaveRequest::findOrFail($leaveRequestId);
+        $start = CarbonImmutable::parse($start)->startOfDay();
+        $end = CarbonImmutable::parse($end)->startOfDay();
 
-        if ($leaveRequest->status !== 'pending') {
-            throw new \InvalidArgumentException('Leave request is not pending');
+        if ($end->lt($start)) {
+            return 0.0;
         }
 
-        $leaveRequest->update([
-            'status' => 'approved',
-            'approved_by' => auth()->id(),
-            'approved_at' => now(),
-        ]);
-
-        return $leaveRequest;
+        return $type->countsWorkingDays()
+            ? (float) KenyaHolidays::workingDaysBetween($start, $end)
+            : (float) ($start->diffInDays($end) + 1);
     }
 
-    public function rejectLeaveRequest(int $leaveRequestId, string $rejectionReason): LeaveRequest
+    /** Months of service in a year up to and including $throughMonth (1-12). */
+    public function serviceMonths(Employee $employee, int $year, int $throughMonth = 12): int
     {
-        $leaveRequest = LeaveRequest::findOrFail($leaveRequestId);
+        $months = 0;
 
-        if ($leaveRequest->status !== 'pending') {
-            throw new \InvalidArgumentException('Leave request is not pending');
+        for ($month = 1; $month <= $throughMonth; $month++) {
+            $mid = CarbonImmutable::create($year, $month, 15)->startOfDay();
+            $hired = $employee->hire_date && $employee->hire_date->lte($mid);
+            $notLeft = ! $employee->termination_date || $employee->termination_date->gte($mid);
+            $months += ($hired && $notLeft) ? 1 : 0;
         }
 
-        $leaveRequest->update([
-            'status' => 'rejected',
-            'rejection_reason' => $rejectionReason,
-        ]);
-
-        return $leaveRequest;
+        return $months;
     }
 
-    public function cancelLeaveRequest(int $leaveRequestId): LeaveRequest
+    /** Full-year (pro-rata for joiners/leavers) entitlement for the year. */
+    public function entitlementFor(Employee $employee, LeaveType $type, int $year): float
     {
-        $leaveRequest = LeaveRequest::findOrFail($leaveRequestId);
-
-        if (!in_array($leaveRequest->status, ['pending', 'approved'])) {
-            throw new \InvalidArgumentException('Leave request cannot be cancelled');
+        if ($type->gender && $employee->gender && $type->gender !== $employee->gender) {
+            return 0.0;
         }
 
-        $leaveRequest->update([
-            'status' => 'cancelled',
-        ]);
+        if ($type->accrues_monthly) {
+            return min((float) $type->days_per_year, round($this->serviceMonths($employee, $year) * $this->monthlyAccrual($type), 2));
+        }
 
-        return $leaveRequest;
+        return (float) $type->days_per_year;
     }
 
-    public function getEmployeeLeaveBalance(Employee $employee, Carbon $asOf = null): array
+    /** Entitlement earned so far for accruing types, as of a date. */
+    public function accruedTo(Employee $employee, LeaveType $type, CarbonInterface $asOf): float
     {
-        $asOf = $asOf ?? now();
-        $yearStart = $asOf->copy()->startOfYear();
-        $yearEnd = $asOf->copy()->endOfYear();
-
-        $leaveTypes = LeaveType::active()->get();
-        $balances = [];
-
-        foreach ($leaveTypes as $leaveType) {
-            $totalAllowed = $leaveType->days_allowed_per_year;
-            $taken = $this->getLeaveTaken($employee, $leaveType, $yearStart, $yearEnd);
-            $pending = $this->getPendingLeave($employee, $leaveType, $yearStart, $yearEnd);
-
-            $balances[$leaveType->code] = [
-                'leave_type' => $leaveType,
-                'total_allowed' => $totalAllowed,
-                'taken' => $taken,
-                'pending' => $pending,
-                'available' => $totalAllowed - $taken - $pending,
-            ];
+        if (! $type->accrues_monthly) {
+            return $this->entitlementFor($employee, $type, $asOf->year);
         }
 
-        return $balances;
+        return min(
+            $this->entitlementFor($employee, $type, $asOf->year),
+            round($this->serviceMonths($employee, $asOf->year, $asOf->month) * $this->monthlyAccrual($type), 2),
+        );
     }
 
-    public function getLeaveReport(Carbon $startDate, Carbon $endDate, ?int $departmentId = null): array
+    /** The (refreshed) balance row for an employee, type and year. */
+    public function balance(Employee $employee, LeaveType $type, int $year, bool $lock = false): LeaveBalance
     {
-        $query = LeaveRequest::with(['employee', 'leaveType', 'approvedBy'])
-            ->whereBetween('start_date', [$startDate, $endDate]);
+        $query = LeaveBalance::query()
+            ->where('employee_id', $employee->id)
+            ->where('leave_type_id', $type->id)
+            ->where('year', $year);
 
-        if ($departmentId) {
-            $query->whereHas('employee', function ($q) use ($departmentId) {
-                $q->where('department_id', $departmentId);
-            });
+        $balance = ($lock ? $query->lockForUpdate() : $query)->first()
+            ?? LeaveBalance::create(['employee_id' => $employee->id, 'leave_type_id' => $type->id, 'year' => $year]);
+
+        $entitled = $this->entitlementFor($employee, $type, $year);
+
+        if ((float) $balance->entitled !== $entitled) {
+            $balance->forceFill(['entitled' => $entitled])->save();
         }
 
-        $leaveRequests = $query->get();
-
-        $summary = [
-            'total_requests' => $leaveRequests->count(),
-            'pending_requests' => $leaveRequests->where('status', 'pending')->count(),
-            'approved_requests' => $leaveRequests->where('status', 'approved')->count(),
-            'rejected_requests' => $leaveRequests->where('status', 'rejected')->count(),
-            'cancelled_requests' => $leaveRequests->where('status', 'cancelled')->count(),
-            'total_days_taken' => $leaveRequests->where('status', 'approved')->sum('days_requested'),
-        ];
-
-        $byLeaveType = $leaveRequests->groupBy('leave_type.name')
-            ->map(function ($requests, $type) {
-                return [
-                    'leave_type' => $type,
-                    'total_requests' => $requests->count(),
-                    'approved_requests' => $requests->where('status', 'approved')->count(),
-                    'total_days' => $requests->where('status', 'approved')->sum('days_requested'),
-                ];
-            })
-            ->values();
-
-        $byDepartment = $leaveRequests->groupBy('employee.department.name')
-            ->map(function ($requests, $department) {
-                return [
-                    'department' => $department,
-                    'total_requests' => $requests->count(),
-                    'approved_requests' => $requests->where('status', 'approved')->count(),
-                    'total_days' => $requests->where('status', 'approved')->sum('days_requested'),
-                ];
-            })
-            ->values();
-
-        return [
-            'period' => [
-                'start_date' => $startDate->toDateString(),
-                'end_date' => $endDate->toDateString(),
-            ],
-            'summary' => $summary,
-            'by_leave_type' => $byLeaveType,
-            'by_department' => $byDepartment,
-            'requests' => $leaveRequests,
-        ];
+        return $balance;
     }
 
-    private function validateLeaveRequest(Employee $employee, LeaveType $leaveType, array $data): array
+    /** Create balance rows for every active leave type for the year. */
+    public function initialiseBalances(Employee $employee, int $year): void
     {
-        $errors = [];
+        foreach (LeaveType::query()->active()->get() as $type) {
+            $this->balance($employee, $type, $year);
+        }
+    }
 
-        // Check if employee has sufficient leave balance
-        $balance = $this->getEmployeeLeaveBalance($employee);
-        $leaveTypeBalance = $balance[$leaveType->code]['available'] ?? 0;
+    /** Days the employee may still request for this type, considering accrual to $asOf. */
+    public function available(Employee $employee, LeaveType $type, CarbonInterface $asOf): float
+    {
+        $balance = $this->balance($employee, $type, $asOf->year);
+        $earned = $type->accrues_monthly && ! $this->settings->get('hr.leave_allow_advance', false)
+            ? $this->accruedTo($employee, $type, $asOf)
+            : (float) $balance->entitled;
 
-        $daysRequested = $this->calculateLeaveDays($data['start_date'], $data['end_date']);
+        return round($earned + (float) $balance->carried_forward - (float) $balance->taken - (float) $balance->pending, 2);
+    }
 
-        if ($daysRequested > $leaveTypeBalance) {
-            $errors[] = "Insufficient {$leaveType->name} balance. Available: {$leaveTypeBalance}, Requested: {$daysRequested}";
+    public function request(
+        Employee $employee,
+        LeaveType $type,
+        CarbonInterface|string $start,
+        CarbonInterface|string $end,
+        ?string $reason = null,
+    ): LeaveRequest {
+        $start = Carbon::parse($start)->startOfDay();
+        $end = Carbon::parse($end)->startOfDay();
+
+        if (! $employee->isActive()) {
+            throw new HRException("{$employee->full_name} is not an active employee.");
         }
 
-        // Check for overlapping leave requests
-        $overlappingRequests = $this->checkOverlappingLeave($employee, $data['start_date'], $data['end_date']);
-        if ($overlappingRequests > 0) {
-            $errors[] = 'Leave dates overlap with existing leave requests';
+        if (! $type->is_active) {
+            throw new HRException("{$type->name} is no longer offered.");
         }
 
-        // Check minimum notice period (simplified - 3 days for annual leave)
-        if ($leaveType->requires_approval) {
-            $noticePeriod = now()->diffInDays(Carbon::parse($data['start_date']));
-            if ($noticePeriod < 3) {
-                $errors[] = 'Minimum 3 days notice required for this leave type';
+        if ($type->gender && $employee->gender !== $type->gender) {
+            throw new HRException("{$type->name} applies to " . ($type->gender === 'female' ? 'female' : 'male') . ' employees only.');
+        }
+
+        if ($end->lt($start)) {
+            throw new HRException('The leave end date is before the start date.');
+        }
+
+        if ($start->year !== $end->year) {
+            throw new HRException('Leave cannot span two calendar years. Submit one request up to 31 December and another from 1 January.');
+        }
+
+        if ($employee->hire_date && $start->lt($employee->hire_date)) {
+            throw new HRException('Leave cannot start before the employee\'s hire date.');
+        }
+
+        $days = $this->countDays($type, $start, $end);
+
+        if ($days <= 0) {
+            throw new HRException('The selected dates fall on weekends or public holidays only; no leave days would be used.');
+        }
+
+        return DB::transaction(function () use ($employee, $type, $start, $end, $reason, $days) {
+            $overlap = LeaveRequest::query()
+                ->where('employee_id', $employee->id)
+                ->live()
+                ->whereDate('start_date', '<=', $end->toDateString())
+                ->whereDate('end_date', '>=', $start->toDateString())
+                ->first();
+
+            if ($overlap) {
+                throw new HRException(sprintf(
+                    'These dates overlap another %s leave request (%s to %s).',
+                    $overlap->status, $overlap->start_date->format('d M Y'), $overlap->end_date->format('d M Y'),
+                ));
             }
+
+            $balance = $this->balance($employee, $type, $start->year, lock: true);
+            $available = $this->available($employee, $type, $end);
+
+            if ($days > $available) {
+                throw new HRException(sprintf(
+                    'Insufficient %s balance: %s day(s) requested, %s available%s.',
+                    $type->name, self::fmt($days), self::fmt(max(0, $available)),
+                    $type->accrues_monthly ? ' (accrued to ' . $end->format('M Y') . ')' : '',
+                ));
+            }
+
+            $request = new LeaveRequest([
+                'employee_id' => $employee->id,
+                'leave_type_id' => $type->id,
+                'start_date' => $start->toDateString(),
+                'end_date' => $end->toDateString(),
+                'reason' => $reason,
+            ]);
+            $request->forceFill(['days' => $days, 'status' => LeaveRequest::STATUS_PENDING, 'requested_by' => auth()->id()])->save();
+
+            $balance->forceFill(['pending' => round((float) $balance->pending + $days, 2)])->save();
+
+            return $request;
+        });
+    }
+
+    public function approve(LeaveRequest $request, ?User $approver = null): LeaveRequest
+    {
+        $approver ??= auth()->user();
+
+        return DB::transaction(function () use ($request, $approver) {
+            $request = LeaveRequest::query()->lockForUpdate()->findOrFail($request->id);
+
+            if (! $request->isPending()) {
+                throw new HRException("Only pending requests can be approved; this one is {$request->status}.");
+            }
+
+            if ($approver && $request->employee?->user_id && (int) $request->employee->user_id === (int) $approver->id) {
+                throw new HRException('You cannot approve your own leave request.');
+            }
+
+            $balance = $this->balance($request->employee, $request->leaveType, $request->start_date->year, lock: true);
+            $days = (float) $request->days;
+            $balance->forceFill([
+                'pending' => max(0, round((float) $balance->pending - $days, 2)),
+                'taken' => round((float) $balance->taken + $days, 2),
+            ])->save();
+
+            $request->forceFill([
+                'status' => LeaveRequest::STATUS_APPROVED,
+                'approved_by' => $approver?->id,
+                'approved_at' => now(),
+            ])->save();
+
+            $this->audit->record($request, 'approved', "Approved {$request->leaveType->name} for {$request->employee->full_name} ({$days} days)");
+
+            return $request;
+        });
+    }
+
+    public function reject(LeaveRequest $request, string $reason): LeaveRequest
+    {
+        if (trim($reason) === '') {
+            throw new HRException('Give a reason for rejecting the request.');
         }
 
-        return [
-            'is_valid' => empty($errors),
-            'errors' => $errors,
-        ];
+        return DB::transaction(function () use ($request, $reason) {
+            $request = LeaveRequest::query()->lockForUpdate()->findOrFail($request->id);
+
+            if (! $request->isPending()) {
+                throw new HRException("Only pending requests can be rejected; this one is {$request->status}.");
+            }
+
+            $balance = $this->balance($request->employee, $request->leaveType, $request->start_date->year, lock: true);
+            $balance->forceFill(['pending' => max(0, round((float) $balance->pending - (float) $request->days, 2))])->save();
+
+            $request->forceFill([
+                'status' => LeaveRequest::STATUS_REJECTED,
+                'approved_by' => auth()->id(),
+                'approved_at' => now(),
+                'rejection_reason' => mb_substr($reason, 0, 255),
+            ])->save();
+
+            $this->audit->record($request, 'rejected', "Rejected leave request: {$reason}");
+
+            return $request;
+        });
     }
 
-    private function calculateLeaveDays(string $startDate, string $endDate): int
+    /** Withdraw a pending request, or cancel approved leave (days return to the balance). */
+    public function cancel(LeaveRequest $request, ?string $reason = null): LeaveRequest
     {
-        $start = Carbon::parse($startDate);
-        $end = Carbon::parse($endDate);
-        
-        return $start->diffInDays($end);
+        return DB::transaction(function () use ($request, $reason) {
+            $request = LeaveRequest::query()->lockForUpdate()->findOrFail($request->id);
+
+            if (! in_array($request->status, [LeaveRequest::STATUS_PENDING, LeaveRequest::STATUS_APPROVED], true)) {
+                throw new HRException("This request is already {$request->status}.");
+            }
+
+            $balance = $this->balance($request->employee, $request->leaveType, $request->start_date->year, lock: true);
+            $column = $request->isPending() ? 'pending' : 'taken';
+            $balance->forceFill([$column => max(0, round((float) $balance->{$column} - (float) $request->days, 2))])->save();
+
+            $request->forceFill([
+                'status' => LeaveRequest::STATUS_CANCELLED,
+                'cancelled_by' => auth()->id(),
+                'cancelled_at' => now(),
+                'rejection_reason' => $reason ? mb_substr($reason, 0, 255) : $request->rejection_reason,
+            ])->save();
+
+            $this->audit->record($request, 'cancelled', $reason ? "Cancelled: {$reason}" : 'Leave request cancelled');
+
+            return $request;
+        });
     }
 
-    private function getLeaveTaken(Employee $employee, LeaveType $leaveType, Carbon $yearStart, Carbon $yearEnd): int
+    /**
+     * Move unused leave from $fromYear into $fromYear + 1, capped by hr.leave_carry_forward_max.
+     * Idempotent: the next year's carried_forward is set (not added). Returns rows updated.
+     */
+    public function carryForward(int $fromYear): int
     {
-        return LeaveRequest::where('employee_id', $employee->id)
-            ->where('leave_type_id', $leaveType->id)
-            ->where('status', 'approved')
-            ->whereBetween('start_date', [$yearStart, $yearEnd])
-            ->sum('days_requested');
+        $cap = (float) $this->settings->get('hr.leave_carry_forward_max', 5);
+        $updated = 0;
+
+        $balances = LeaveBalance::query()
+            ->where('year', $fromYear)
+            ->whereHas('leaveType', fn ($q) => $q->where('allow_carry_forward', true))
+            ->with(['employee' => fn ($q) => $q->withoutGlobalScopes(), 'leaveType'])
+            ->get();
+
+        DB::transaction(function () use ($balances, $fromYear, $cap, &$updated) {
+            foreach ($balances as $balance) {
+                $employee = $balance->employee;
+
+                if (! $employee || $employee->status === Employee::STATUS_TERMINATED) {
+                    continue;
+                }
+
+                // Refresh the closing year's entitlement first (pro-rata may have changed).
+                $closing = $this->balance($employee, $balance->leaveType, $fromYear);
+                $unused = max(0, (float) $closing->entitled + (float) $closing->carried_forward - (float) $closing->taken - (float) $closing->pending);
+
+                $next = $this->balance($employee, $balance->leaveType, $fromYear + 1, lock: true);
+                $next->forceFill(['carried_forward' => round(min($unused, $cap), 2)])->save();
+                $updated++;
+            }
+        });
+
+        return $updated;
     }
 
-    private function getPendingLeave(Employee $employee, LeaveType $leaveType, Carbon $yearStart, Carbon $yearEnd): int
+    protected function monthlyAccrual(LeaveType $type): float
     {
-        return LeaveRequest::where('employee_id', $employee->id)
-            ->where('leave_type_id', $leaveType->id)
-            ->where('status', 'pending')
-            ->whereBetween('start_date', [$yearStart, $yearEnd])
-            ->sum('days_requested');
+        return (float) ($type->monthly_accrual ?: round((float) $type->days_per_year / 12, 4));
     }
 
-    private function checkOverlappingLeave(Employee $employee, string $startDate, string $endDate): int
+    protected static function fmt(float $days): string
     {
-        return LeaveRequest::where('employee_id', $employee->id)
-            ->whereIn('status', ['pending', 'approved'])
-            ->where(function ($query) use ($startDate, $endDate) {
-                $query->where(function ($subQuery) use ($startDate, $endDate) {
-                    $subQuery->where('start_date', '<=', $endDate)
-                          ->where('end_date', '>=', $startDate);
-                })->orWhere(function ($subQuery) use ($startDate, $endDate) {
-                    $subQuery->where('start_date', '<=', $startDate)
-                          ->where('end_date', '>=', $startDate);
-                });
-            })
-            ->count();
-    }
-
-    public function getLeaveCalendar(Carbon $startDate, Carbon $endDate, ?int $departmentId = null): array
-    {
-        $query = LeaveRequest::with(['employee', 'leaveType'])
-            ->where('status', 'approved')
-            ->whereBetween('start_date', [$startDate, $endDate]);
-
-        if ($departmentId) {
-            $query->whereHas('employee', function ($q) use ($departmentId) {
-                $q->where('department_id', $departmentId);
-            });
-        }
-
-        $leaveRequests = $query->get();
-        $calendar = [];
-
-        foreach ($leaveRequests as $request) {
-            $calendar[] = [
-                'id' => $request->id,
-                'title' => "{$request->employee->full_name} - {$request->leaveType->name}",
-                'start' => $request->start_date,
-                'end' => $request->end_date,
-                'employee' => $request->employee,
-                'leave_type' => $request->leaveType,
-                'days' => $request->days_requested,
-            ];
-        }
-
-        return [
-            'period' => [
-                'start_date' => $startDate->toDateString(),
-                'end_date' => $endDate->toDateString(),
-            ],
-            'calendar' => $calendar,
-        ];
+        return rtrim(rtrim(number_format($days, 2), '0'), '.');
     }
 }

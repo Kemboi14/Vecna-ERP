@@ -3,7 +3,6 @@
 namespace Modules\Inventory\Filament\Resources\ProductResource\Pages;
 
 use Modules\Inventory\Filament\Resources\ProductResource;
-use Filament\Actions;
 use Filament\Resources\Pages\ListRecords;
 
 class ListProducts extends ListRecords
@@ -13,7 +12,7 @@ class ListProducts extends ListRecords
     protected function getHeaderActions(): array
     {
         return [
-            Actions\CreateAction::make(),
+            \Filament\Actions\CreateAction::make(),
         ];
     }
 }

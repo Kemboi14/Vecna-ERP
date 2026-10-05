@@ -73,9 +73,9 @@ return [
                 'database' => env('CENTRAL_DB_DATABASE', env('DB_DATABASE', database_path('database.sqlite'))),
                 'prefix' => '',
                 'foreign_key_constraints' => env('CENTRAL_DB_FOREIGN_KEYS', env('DB_FOREIGN_KEYS', true)),
-                'busy_timeout' => null,
-                'journal_mode' => null,
-                'synchronous' => null,
+                'busy_timeout' => env('DB_SQLITE_BUSY_TIMEOUT', 5000),
+                'journal_mode' => env('DB_SQLITE_JOURNAL_MODE'),
+                'synchronous' => env('DB_SQLITE_SYNCHRONOUS'),
             ],
         },
 

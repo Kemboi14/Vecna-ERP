@@ -2,64 +2,52 @@
 
 namespace Tests\Feature;
 
+use Illuminate\Support\Facades\Artisan;
+use Modules\Core\Exceptions\WorkspaceReadOnlyException;
 use Modules\Core\Models\Tenant;
-use Modules\Core\Models\User;
-use Illuminate\Foundation\Testing\RefreshDatabase;
+use Modules\CRM\Models\Customer;
 use Tests\TestCase;
-use Illuminate\Support\Facades\Route;
 
 class SubscriptionEnforcementTest extends TestCase
 {
-    use RefreshDatabase;
+    protected ?array $tenantModules = ['Inventory', 'Finance', 'CRM'];
 
-    protected function setUp(): void
+    public function test_expired_trial_makes_the_workspace_read_only_but_readable(): void
     {
-        parent::setUp();
+        $this->enterTenant();
+        Customer::create(['name' => 'Existing Customer']);
 
-        $this->artisan('tenancy:install');
-        $this->artisan('migrate:fresh', ['--path' => database_path('migrations/central')]);
+        tenant()->forceFill(['subscription_status' => Tenant::STATUS_TRIALING, 'trial_ends_at' => now()->subDay()])->save();
+
+        $this->assertSame(1, Customer::query()->count());
+
+        $this->expectException(WorkspaceReadOnlyException::class);
+        Customer::create(['name' => 'Blocked Customer']);
     }
 
-    /** @test */
-    public function it_blocks_writes_when_subscription_is_not_active()
+    public function test_active_workspace_can_write(): void
     {
-        $tenant = Tenant::create(['id' => 'test-tenant', 'name' => 'Test', 'subscription_status' => 'suspended']);
+        $this->enterTenant();
 
-        tenancy()->initialize($tenant);
-        $user = User::create(['name' => 'Owner', 'email' => 'owner@test.com', 'password' => bcrypt('password')]);
-        tenancy()->end();
-
-        // Simulate a tenant-routed request to a write endpoint
-        Route::get('/test-write', function () {
-            return response()->json(['ok' => true]);
-        })->middleware(['web', 'tenancy', 'auth']);
-
-        // Authenticate as tenant user
-        $this->actingAs($user);
-        tenancy()->initialize($tenant);
-
-        // Expect 403 due to subscription enforcement
-        $response = $this->get('/test-write');
-        $response->assertStatus(403);
+        $this->assertNotNull(Customer::create(['name' => 'Allowed'])->code);
     }
 
-    /** @test */
-    public function it_allows_writes_when_subscription_is_active()
+    public function test_daily_lifecycle_marks_past_due_then_suspends(): void
     {
-        $tenant = Tenant::create(['id' => 'test-tenant', 'name' => 'Test', 'subscription_status' => 'active']);
-
-        tenancy()->initialize($tenant);
-        $user = User::create(['name' => 'Owner', 'email' => 'owner@test.com', 'password' => bcrypt('password')]);
+        $this->enterTenant();
+        $tenant = tenant();
         tenancy()->end();
 
-        Route::get('/test-write', function () {
-            return response()->json(['ok' => true]);
-        })->middleware(['web', 'tenancy', 'auth']);
+        $tenant->forceFill(['subscription_status' => Tenant::STATUS_ACTIVE, 'current_period_ends_at' => now()->subDay()])->save();
 
-        $this->actingAs($user);
-        tenancy()->initialize($tenant);
+        Artisan::call('vecna:subscriptions');
+        $tenant->refresh();
+        $this->assertSame(Tenant::STATUS_PAST_DUE, $tenant->subscription_status);
+        $this->assertTrue($tenant->isWritable(), 'Grace period keeps the workspace writable.');
 
-        $response = $this->get('/test-write');
-        $response->assertOk();
+        $tenant->forceFill(['grace_ends_at' => now()->subMinute()])->save();
+        Artisan::call('vecna:subscriptions');
+        $this->assertSame(Tenant::STATUS_SUSPENDED, $tenant->refresh()->subscription_status);
+        $this->assertFalse($tenant->isWritable());
     }
 }

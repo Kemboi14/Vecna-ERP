@@ -10,39 +10,59 @@ return new class extends Migration
     {
         Schema::create('customers', function (Blueprint $table) {
             $table->id();
-            $table->string('customer_code')->unique();
-            $table->string('company_name');
-            $table->string('contact_person');
-            $table->string('email');
-            $table->string('phone');
-            $table->string('mobile')->nullable();
-            $table->text('address');
-            $table->string('city');
-            $table->string('postal_code')->nullable();
+            $table->string('code')->unique();                 // CUS-00001
+            $table->string('type')->default('business');      // individual, business, government, ngo
+            $table->string('name');                           // trading / display name
+            $table->string('contact_person')->nullable();
+            $table->string('email')->nullable();
+            $table->string('phone', 30)->nullable();
+            $table->string('kra_pin', 20)->nullable();        // required on tax invoices for VAT-registered buyers
+            $table->string('address')->nullable();
+            $table->string('city')->nullable();
             $table->string('country')->default('Kenya');
-            $table->string('industry')->nullable();
-            $table->enum('customer_type', ['individual', 'business', 'government', 'ngo']);
-            $table->enum('status', ['lead', 'prospect', 'active', 'inactive', 'suspended']);
-            $table->decimal('credit_limit', 12, 2)->nullable();
-            $table->date('last_contact_date')->nullable();
+            $table->decimal('credit_limit', 15, 2)->nullable(); // null = no limit enforced
+            $table->unsignedSmallInteger('payment_terms_days')->nullable(); // null = company default
+            $table->boolean('is_active')->default(true);
             $table->text('notes')->nullable();
-            $table->json('social_media')->nullable();
-            $table->json('custom_fields')->nullable();
-            $table->foreignId('assigned_to')->nullable()->constrained('users')->onDelete('set null');
-            $table->foreignId('created_by')->constrained('users')->onDelete('restrict');
-            $table->foreignId('tenant_id')->constrained()->onDelete('cascade');
+            $table->foreignId('assigned_to')->nullable()->constrained('users')->nullOnDelete();
+            $table->foreignId('created_by')->nullable()->constrained('users')->nullOnDelete();
             $table->timestamps();
             $table->softDeletes();
-            
-            $table->index(['tenant_id', 'customer_code']);
-            $table->index(['tenant_id', 'status']);
-            $table->index(['tenant_id', 'customer_type']);
-            $table->index(['customer_code', 'company_name', 'contact_person', 'email']);
+
+            $table->index(['is_active', 'name']);
+            $table->index('phone');
+        });
+
+        Schema::create('suppliers', function (Blueprint $table) {
+            $table->id();
+            $table->string('code')->unique();                 // SUP-00001
+            $table->string('name');
+            $table->string('contact_person')->nullable();
+            $table->string('email')->nullable();
+            $table->string('phone', 30)->nullable();
+            $table->string('kra_pin', 20)->nullable();        // needed to claim input VAT
+            $table->string('address')->nullable();
+            $table->string('city')->nullable();
+            $table->string('country')->default('Kenya');
+            $table->unsignedSmallInteger('payment_terms_days')->default(30);
+            $table->string('bank_name')->nullable();
+            $table->string('bank_account_name')->nullable();
+            $table->string('bank_account_number')->nullable();
+            $table->string('mpesa_paybill')->nullable();
+            $table->string('mpesa_account')->nullable();
+            $table->boolean('is_active')->default(true);
+            $table->text('notes')->nullable();
+            $table->foreignId('created_by')->nullable()->constrained('users')->nullOnDelete();
+            $table->timestamps();
+            $table->softDeletes();
+
+            $table->index(['is_active', 'name']);
         });
     }
 
     public function down(): void
     {
+        Schema::dropIfExists('suppliers');
         Schema::dropIfExists('customers');
     }
 };

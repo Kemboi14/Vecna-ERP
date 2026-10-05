@@ -2,18 +2,23 @@
 
 namespace Tests\Feature;
 
-// use Illuminate\Foundation\Testing\RefreshDatabase;
 use Tests\TestCase;
 
+/** Public site smoke test (central domain). */
 class ExampleTest extends TestCase
 {
-    /**
-     * A basic test example.
-     */
-    public function test_the_application_returns_a_successful_response(): void
+    public function test_landing_page_lists_active_plans(): void
     {
-        $response = $this->get('/');
+        $this->get('http://localhost/')
+            ->assertOk()
+            ->assertSee('Starter')
+            ->assertSee('Business')
+            ->assertSee('Enterprise');
+    }
 
-        $response->assertStatus(200);
+    public function test_sign_up_and_sign_in_pages_render(): void
+    {
+        $this->get('http://localhost/register?plan=business')->assertOk()->assertSee('Create my workspace');
+        $this->get('http://localhost/login')->assertOk()->assertSee('Sign in')->assertSee('Go to my workspace by address');
     }
 }

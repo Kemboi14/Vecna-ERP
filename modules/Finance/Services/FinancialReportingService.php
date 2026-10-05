@@ -2,439 +2,581 @@
 
 namespace Modules\Finance\Services;
 
-use Modules\Finance\Models\Transaction;
+use Illuminate\Support\Carbon;
+use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\DB;
+use Modules\Core\Services\Settings;
+use Modules\Core\Support\Money;
 use Modules\Finance\Models\Account;
 use Modules\Finance\Models\JournalEntry;
-use Modules\Finance\Models\JournalEntryLine;
-use Modules\Finance\Models\Invoice;
-use Modules\Finance\Models\Expense;
-use Modules\POS\Models\Sale;
-use Illuminate\Support\Facades\DB;
-use Carbon\Carbon;
 
+/**
+ * Financial statements computed directly from posted journal lines.
+ */
 class FinancialReportingService
 {
-    private VatCalculationService $vatService;
-
-    public function __construct(VatCalculationService $vatService)
+    public function __construct(protected Settings $settings)
     {
-        $this->vatService = $vatService;
     }
 
     /**
-     * Get comprehensive financial dashboard data.
+     * Debit/credit totals per account within a date window.
+     *
+     * @return Collection<int, object{account_id: int, debit: float, credit: float}>
      */
-    public function getFinancialDashboard(Carbon $startDate, Carbon $endDate, ?int $branchId = null): array
+    protected function movements(?string $from, ?string $to, ?int $branchId = null): Collection
     {
+        return DB::table('journal_entry_lines as l')
+            ->join('journal_entries as e', 'e.id', '=', 'l.journal_entry_id')
+            ->whereIn('e.status', [JournalEntry::STATUS_POSTED, JournalEntry::STATUS_REVERSED])
+            ->when($from, fn ($q) => $q->whereDate('e.entry_date', '>=', $from))
+            ->when($to, fn ($q) => $q->whereDate('e.entry_date', '<=', $to))
+            ->when($branchId, fn ($q) => $q->where('l.branch_id', $branchId))
+            ->groupBy('l.account_id')
+            ->select('l.account_id', DB::raw('SUM(l.debit) as debit'), DB::raw('SUM(l.credit) as credit'))
+            ->get()
+            ->keyBy('account_id');
+    }
+
+    /**
+     * Trial balance as at a date. Debit and credit columns always total equally.
+     *
+     * @return array{rows: array<int, array<string, mixed>>, total_debit: float, total_credit: float, balanced: bool, as_of: string}
+     */
+    public function trialBalance(string $asOf, ?int $branchId = null): array
+    {
+        $movements = $this->movements(null, $asOf, $branchId);
+        $rows = [];
+        $totalDebit = $totalCredit = 0.0;
+
+        foreach (Account::query()->where('is_postable', true)->orderBy('code')->get() as $account) {
+            $m = $movements->get($account->id);
+
+            if (! $m) {
+                continue;
+            }
+
+            $net = Money::round((float) $m->debit - (float) $m->credit);
+
+            if ($net == 0.0) {
+                continue;
+            }
+
+            $rows[] = [
+                'account_id' => $account->id,
+                'code' => $account->code,
+                'name' => $account->name,
+                'type' => $account->type,
+                'debit' => $net > 0 ? $net : 0.0,
+                'credit' => $net < 0 ? -$net : 0.0,
+            ];
+
+            $net > 0 ? $totalDebit += $net : $totalCredit += -$net;
+        }
+
         return [
-            'summary_metrics' => $this->getSummaryMetrics($startDate, $endDate, $branchId),
-            'revenue_breakdown' => $this->getRevenueBreakdown($startDate, $endDate, $branchId),
-            'expense_breakdown' => $this->getExpenseBreakdown($startDate, $endDate, $branchId),
-            'cash_flow' => $this->getCashFlowSummary($startDate, $endDate, $branchId),
-            'vat_summary' => $this->getVatSummary($startDate, $endDate),
-            'profit_loss' => $this->getProfitLossStatement($startDate, $endDate, $branchId),
-            'balance_sheet' => $this->getBalanceSheet($endDate, $branchId),
-            'key_ratios' => $this->getFinancialRatios($startDate, $endDate, $branchId),
+            'rows' => $rows,
+            'total_debit' => Money::round($totalDebit),
+            'total_credit' => Money::round($totalCredit),
+            'balanced' => Money::equals($totalDebit, $totalCredit),
+            'as_of' => $asOf,
         ];
     }
 
     /**
-     * Get summary metrics for a specific date range and optional branch.
+     * Income statement for a period.
      */
-    public function getSummary(Carbon $startDate, Carbon $endDate, ?int $branchId = null): array
+    public function profitAndLoss(string $from, string $to, ?int $branchId = null): array
     {
-        return $this->getSummaryMetrics($startDate, $endDate, $branchId);
-    }
+        $movements = $this->movements($from, $to, $branchId);
+        $sections = ['revenue' => [], 'cost_of_sales' => [], 'operating_expenses' => [], 'other_expenses' => []];
 
-    private function getSummaryMetrics(Carbon $startDate, Carbon $endDate, ?int $branchId = null): array
-    {
-        $journalQuery = JournalEntry::posted()
-            ->byPeriod($startDate->toDateString(), $endDate->toDateString());
+        $accounts = Account::query()->where('is_postable', true)->whereIn('type', ['revenue', 'expense'])->orderBy('code')->get();
 
-        if ($branchId) {
-            $journalQuery->whereHas('lines.account', function($query) use ($branchId) {
-                $query->where('branch_id', $branchId);
-            });
+        foreach ($accounts as $account) {
+            $m = $movements->get($account->id);
+
+            if (! $m) {
+                continue;
+            }
+
+            // Revenue shown as credit-positive, expenses as debit-positive (contra accounts net off naturally).
+            $amount = $account->type === 'revenue'
+                ? Money::round((float) $m->credit - (float) $m->debit)
+                : Money::round((float) $m->debit - (float) $m->credit);
+
+            if ($amount == 0.0) {
+                continue;
+            }
+
+            $section = match (true) {
+                $account->type === 'revenue' => 'revenue',
+                $account->subtype === 'cost_of_sales' => 'cost_of_sales',
+                $account->subtype === 'other_expense' => 'other_expenses',
+                default => 'operating_expenses',
+            };
+
+            $sections[$section][] = ['account_id' => $account->id, 'code' => $account->code, 'name' => $account->name, 'amount' => $amount];
         }
 
-        $totals = $journalQuery->first([
-            DB::raw('SUM(total_debit) as total_debits'),
-            DB::raw('SUM(total_credit) as total_credits'),
-        ]);
+        $sum = fn (array $rows) => Money::round(array_sum(array_column($rows, 'amount')));
 
-        // Get revenue and expenses from journal entries
-        $revenueTotal = JournalEntryLine::whereHas('journalEntry', function($query) use ($startDate, $endDate) {
-                $query->posted()->byPeriod($startDate->toDateString(), $endDate->toDateString());
-            })
-            ->whereHas('account', function($query) {
-                $query->where('type', 'revenue');
-            })
-            ->credit()
-            ->sum('amount');
-
-        $expenseTotal = JournalEntryLine::whereHas('journalEntry', function($query) use ($startDate, $endDate) {
-                $query->posted()->byPeriod($startDate->toDateString(), $endDate->toDateString());
-            })
-            ->whereHas('account', function($query) {
-                $query->where('type', 'expense');
-            })
-            ->debit()
-            ->sum('amount');
-
-        // Get cash balance
-        $cashBalance = Account::cashAccounts()
-            ->get()
-            ->sum('current_balance');
-
-        // Get sales count
-        $salesCount = Sale::whereBetween('created_at', [$startDate, $endDate])
-            ->when($branchId, function($query, $branchId) {
-                return $query->where('branch_id', $branchId);
-            })
-            ->count();
+        $revenue = $sum($sections['revenue']);
+        $cogs = $sum($sections['cost_of_sales']);
+        $gross = Money::round($revenue - $cogs);
+        $opex = $sum($sections['operating_expenses']);
+        $operating = Money::round($gross - $opex);
+        $other = $sum($sections['other_expenses']);
+        $net = Money::round($operating - $other);
 
         return [
-            'total_revenue' => $revenueTotal,
-            'total_expenses' => $expenseTotal,
-            'net_profit' => $revenueTotal - $expenseTotal,
-            'cash_balance' => $cashBalance,
-            'total_transactions' => $journalQuery->count(),
-            'sales_count' => $salesCount,
-            'average_transaction_value' => $salesCount > 0 ? $revenueTotal / $salesCount : 0,
+            'from' => $from,
+            'to' => $to,
+            'sections' => $sections,
+            'total_revenue' => $revenue,
+            'total_cost_of_sales' => $cogs,
+            'gross_profit' => $gross,
+            'gross_margin' => $revenue != 0.0 ? round($gross / $revenue * 100, 1) : 0.0,
+            'total_operating_expenses' => $opex,
+            'operating_profit' => $operating,
+            'total_other_expenses' => $other,
+            'net_profit' => $net,
+            'net_margin' => $revenue != 0.0 ? round($net / $revenue * 100, 1) : 0.0,
         ];
     }
 
-    private function getRevenueBreakdown(Carbon $startDate, Carbon $endDate, ?int $branchId = null): array
+    /**
+     * Statement of financial position as at a date. Profit for the current financial year
+     * is shown in equity as "Current year earnings" until it is closed to retained earnings.
+     */
+    public function balanceSheet(string $asOf, ?int $branchId = null): array
     {
-        $revenueQuery = JournalEntryLine::whereHas('journalEntry', function($query) use ($startDate, $endDate) {
-                $query->posted()->byPeriod($startDate->toDateString(), $endDate->toDateString());
-            })
-            ->whereHas('account', function($query) {
-                $query->where('type', 'revenue');
-            })
-            ->credit()
-            ->with('account');
+        $movements = $this->movements(null, $asOf, $branchId);
+        $sections = ['asset' => [], 'liability' => [], 'equity' => []];
 
-        if ($branchId) {
-            $revenueQuery->whereHas('account', function($query) use ($branchId) {
-                $query->where('branch_id', $branchId);
-            });
+        foreach (Account::query()->where('is_postable', true)->whereIn('type', array_keys($sections))->orderBy('code')->get() as $account) {
+            $m = $movements->get($account->id);
+
+            if (! $m) {
+                continue;
+            }
+
+            $amount = $account->type === 'asset'
+                ? Money::round((float) $m->debit - (float) $m->credit)
+                : Money::round((float) $m->credit - (float) $m->debit);
+
+            if ($amount != 0.0) {
+                $sections[$account->type][] = ['account_id' => $account->id, 'code' => $account->code, 'name' => $account->name, 'amount' => $amount];
+            }
         }
 
-        $revenueByAccount = $revenueQuery
-            ->select('account_id', DB::raw('SUM(amount) as total'))
-            ->groupBy('account_id')
-            ->get()
-            ->map(function($item) {
-                return [
-                    'account_name' => $item->account->name,
-                    'amount' => $item->total,
-                    'percentage' => 0, // Will be calculated
-                ];
-            });
+        // Revenue/expense not yet closed into retained earnings: prior financial years first,
+        // then the current financial year to the as-of date.
+        $yearStart = $this->financialYearStart(Carbon::parse($asOf));
+        $priorEarnings = $this->profitAndLoss('1900-01-01', $yearStart->copy()->subDay()->toDateString(), $branchId)['net_profit'];
+        $currentEarnings = $this->profitAndLoss($yearStart->toDateString(), $asOf, $branchId)['net_profit'];
 
-        $totalRevenue = $revenueByAccount->sum('amount');
-        
-        return $revenueByAccount->map(function($item) use ($totalRevenue) {
-            $item['percentage'] = $totalRevenue > 0 ? ($item['amount'] / $totalRevenue) * 100 : 0;
-            return $item;
-        })->toArray();
-    }
-
-    private function getExpenseBreakdown(Carbon $startDate, Carbon $endDate, ?int $branchId = null): array
-    {
-        $expenseQuery = JournalEntryLine::whereHas('journalEntry', function($query) use ($startDate, $endDate) {
-                $query->posted()->byPeriod($startDate->toDateString(), $endDate->toDateString());
-            })
-            ->whereHas('account', function($query) {
-                $query->where('type', 'expense');
-            })
-            ->debit()
-            ->with('account');
-
-        if ($branchId) {
-            $expenseQuery->whereHas('account', function($query) use ($branchId) {
-                $query->where('branch_id', $branchId);
-            });
+        if ($priorEarnings != 0.0) {
+            $sections['equity'][] = ['account_id' => null, 'code' => '', 'name' => 'Prior years\' earnings (not yet closed to retained earnings)', 'amount' => $priorEarnings];
         }
 
-        $expensesByAccount = $expenseQuery
-            ->select('account_id', DB::raw('SUM(amount) as total'))
-            ->groupBy('account_id')
-            ->get()
-            ->map(function($item) {
-                return [
-                    'account_name' => $item->account->name,
-                    'amount' => $item->total,
-                    'percentage' => 0, // Will be calculated
-                ];
-            });
+        if ($currentEarnings != 0.0) {
+            $sections['equity'][] = ['account_id' => null, 'code' => '', 'name' => 'Current year earnings', 'amount' => $currentEarnings];
+        }
 
-        $totalExpenses = $expensesByAccount->sum('amount');
-        
-        return $expensesByAccount->map(function($item) use ($totalExpenses) {
-            $item['percentage'] = $totalExpenses > 0 ? ($item['amount'] / $totalExpenses) * 100 : 0;
-            return $item;
-        })->toArray();
-    }
+        $sum = fn (array $rows) => Money::round(array_sum(array_column($rows, 'amount')));
 
-    private function getCashFlowSummary(Carbon $startDate, Carbon $endDate, ?int $branchId = null): array
-    {
-        $cashAccounts = Account::cashAccounts()->pluck('id');
-
-        $cashInflows = JournalEntryLine::whereHas('journalEntry', function($query) use ($startDate, $endDate) {
-                $query->posted()->byPeriod($startDate->toDateString(), $endDate->toDateString());
-            })
-            ->whereIn('account_id', $cashAccounts)
-            ->debit()
-            ->sum('amount');
-
-        $cashOutflows = JournalEntryLine::whereHas('journalEntry', function($query) use ($startDate, $endDate) {
-                $query->posted()->byPeriod($startDate->toDateString(), $endDate->toDateString());
-            })
-            ->whereIn('account_id', $cashAccounts)
-            ->credit()
-            ->sum('amount');
+        $assets = $sum($sections['asset']);
+        $liabilities = $sum($sections['liability']);
+        $equity = $sum($sections['equity']);
 
         return [
-            'cash_inflows' => $cashInflows,
-            'cash_outflows' => $cashOutflows,
-            'net_cash_flow' => $cashInflows - $cashOutflows,
-            'opening_balance' => $this->getOpeningCashBalance($startDate, $branchId),
-            'closing_balance' => $this->getClosingCashBalance($endDate, $branchId),
+            'as_of' => $asOf,
+            'sections' => $sections,
+            'total_assets' => $assets,
+            'total_liabilities' => $liabilities,
+            'total_equity' => $equity,
+            'total_liabilities_and_equity' => Money::round($liabilities + $equity),
+            'balanced' => Money::equals($assets, $liabilities + $equity),
+            'current_year_earnings' => $currentEarnings,
+            'financial_year_start' => $yearStart->toDateString(),
         ];
     }
 
-    private function getVatSummary(Carbon $startDate, Carbon $endDate): array
+    /**
+     * Account statement with opening balance and running balance.
+     */
+    public function generalLedger(Account $account, string $from, string $to): array
     {
-        $period = $this->vatService->getCurrentTaxPeriod();
-        $liability = $this->vatService->getVatLiabilityForPeriod($period);
+        $opening = $account->balance(null, Carbon::parse($from)->subDay()->toDateString());
+        $sign = $account->isDebitNormal() ? 1 : -1;
 
-        return [
-            'current_period' => $period,
-            'output_vat' => $liability['output_vat'],
-            'input_vat' => $liability['input_vat'],
-            'net_vat_payable' => $liability['net_vat_payable'],
-            'vat_trend' => $this->vatService->getVatLiabilityTrend(),
-        ];
-    }
-
-    private function getProfitLossStatement(Carbon $startDate, Carbon $endDate, ?int $branchId = null): array
-    {
-        $revenue = $this->getRevenueByCategory($startDate, $endDate, $branchId);
-        $expenses = $this->getExpensesByCategory($startDate, $endDate, $branchId);
-        
-        $totalRevenue = array_sum(array_column($revenue, 'amount'));
-        $totalExpenses = array_sum(array_column($expenses, 'amount'));
-        $grossProfit = $totalRevenue - ($expenses['cost_of_goods_sold'] ?? 0);
-        $operatingProfit = $grossProfit - ($totalExpenses - ($expenses['cost_of_goods_sold'] ?? 0));
-        $netProfit = $operatingProfit;
-
-        return [
-            'revenue' => $revenue,
-            'expenses' => $expenses,
-            'total_revenue' => $totalRevenue,
-            'total_expenses' => $totalExpenses,
-            'gross_profit' => $grossProfit,
-            'operating_profit' => $operatingProfit,
-            'net_profit' => $netProfit,
-            'profit_margin' => $totalRevenue > 0 ? ($netProfit / $totalRevenue) * 100 : 0,
-        ];
-    }
-
-    private function getBalanceSheet(Carbon $date, ?int $branchId = null): array
-    {
-        $assets = $this->getAccountBalancesByType('asset', $date, $branchId);
-        $liabilities = $this->getAccountBalancesByType('liability', $date, $branchId);
-        $equity = $this->getAccountBalancesByType('equity', $date, $branchId);
-
-        $totalAssets = array_sum(array_column($assets, 'balance'));
-        $totalLiabilities = array_sum(array_column($liabilities, 'balance'));
-        $totalEquity = array_sum(array_column($equity, 'balance'));
-
-        return [
-            'assets' => $assets,
-            'liabilities' => $liabilities,
-            'equity' => $equity,
-            'total_assets' => $totalAssets,
-            'total_liabilities' => $totalLiabilities,
-            'total_equity' => $totalEquity,
-            'balance_check' => abs($totalAssets - ($totalLiabilities + $totalEquity)) < 0.01,
-        ];
-    }
-
-    private function getFinancialRatios(Carbon $startDate, Carbon $endDate, ?int $branchId = null): array
-    {
-        $profitLoss = $this->getProfitLossStatement($startDate, $endDate, $branchId);
-        $balanceSheet = $this->getBalanceSheet($endDate, $branchId);
-
-        return [
-            'current_ratio' => $this->calculateCurrentRatio($balanceSheet),
-            'quick_ratio' => $this->calculateQuickRatio($balanceSheet),
-            'debt_to_equity' => $this->calculateDebtToEquity($balanceSheet),
-            'gross_profit_margin' => $this->calculateGrossProfitMargin($profitLoss),
-            'net_profit_margin' => $this->calculateNetProfitMargin($profitLoss),
-            'return_on_assets' => $this->calculateReturnOnAssets($profitLoss, $balanceSheet),
-            'return_on_equity' => $this->calculateReturnOnEquity($profitLoss, $balanceSheet),
-        ];
-    }
-
-    private function getRevenueByBranch(Carbon $startDate, Carbon $endDate): \Illuminate\Support\Collection
-    {
-        return Transaction::query()
-            ->where('type', 'credit')
-            ->whereBetween('transaction_date', [$startDate->toDateString(), $endDate->toDateString()])
-            ->join('locations', 'transactions.branch_id', '=', 'locations.id')
-            ->select('locations.name', DB::raw('SUM(amount) as total'))
-            ->groupBy('locations.name')
+        $lines = DB::table('journal_entry_lines as l')
+            ->join('journal_entries as e', 'e.id', '=', 'l.journal_entry_id')
+            ->where('l.account_id', $account->id)
+            ->whereIn('e.status', [JournalEntry::STATUS_POSTED, JournalEntry::STATUS_REVERSED])
+            ->whereDate('e.entry_date', '>=', $from)
+            ->whereDate('e.entry_date', '<=', $to)
+            ->orderBy('e.entry_date')->orderBy('e.id')->orderBy('l.line_no')
+            ->select('e.id as entry_id', 'e.number', 'e.entry_date', 'e.reference', 'e.description as entry_description', 'l.description', 'l.debit', 'l.credit')
             ->get();
+
+        $running = $opening;
+        $rows = [];
+
+        foreach ($lines as $line) {
+            $running = Money::round($running + $sign * ((float) $line->debit - (float) $line->credit));
+            $rows[] = [
+                'entry_id' => $line->entry_id,
+                'number' => $line->number,
+                'date' => Carbon::parse($line->entry_date)->toDateString(),
+                'reference' => $line->reference,
+                'description' => $line->description ?: $line->entry_description,
+                'debit' => (float) $line->debit,
+                'credit' => (float) $line->credit,
+                'balance' => $running,
+            ];
+        }
+
+        return [
+            'account' => $account,
+            'from' => $from,
+            'to' => $to,
+            'opening_balance' => $opening,
+            'closing_balance' => $running,
+            'total_debit' => Money::round(array_sum(array_column($rows, 'debit'))),
+            'total_credit' => Money::round(array_sum(array_column($rows, 'credit'))),
+            'rows' => $rows,
+        ];
     }
 
-    // Helper methods for calculations
-    private function getRevenueByCategory(Carbon $startDate, Carbon $endDate, ?int $branchId = null): array
+    /** Balances of every cash/bank/M-Pesa account. */
+    public function cashPosition(?string $asOf = null): array
     {
-        return JournalEntryLine::whereHas('journalEntry', function($query) use ($startDate, $endDate) {
-                $query->posted()->byPeriod($startDate->toDateString(), $endDate->toDateString());
-            })
-            ->whereHas('account', function($query) {
-                $query->where('type', 'revenue');
-            })
-            ->credit()
-            ->with('account')
-            ->get()
-            ->groupBy('account.subtype')
-            ->map(function($lines, $subtype) {
-                return [
-                    'category' => $subtype,
-                    'amount' => $lines->sum('amount'),
-                ];
-            })
-            ->toArray();
+        $asOf ??= now()->toDateString();
+
+        $rows = Account::query()->cashAccounts()->orderBy('code')->get()
+            ->map(fn (Account $account) => ['code' => $account->code, 'name' => $account->name, 'balance' => $account->balance(null, $asOf)])
+            ->all();
+
+        return ['as_of' => $asOf, 'rows' => $rows, 'total' => Money::round(array_sum(array_column($rows, 'balance')))];
     }
 
-    private function getExpensesByCategory(Carbon $startDate, Carbon $endDate, ?int $branchId = null): array
+    /** Key figures for dashboards. */
+    public function summary(Carbon $from, Carbon $to): array
     {
-        return JournalEntryLine::whereHas('journalEntry', function($query) use ($startDate, $endDate) {
-                $query->posted()->byPeriod($startDate->toDateString(), $endDate->toDateString());
-            })
-            ->whereHas('account', function($query) {
-                $query->where('type', 'expense');
-            })
-            ->debit()
-            ->with('account')
-            ->get()
-            ->groupBy('account.subtype')
-            ->map(function($lines, $subtype) {
-                return [
-                    'category' => $subtype,
-                    'amount' => $lines->sum('amount'),
-                ];
-            })
-            ->toArray();
+        $pnl = $this->profitAndLoss($from->toDateString(), $to->toDateString());
+
+        return [
+            'total_revenue' => $pnl['total_revenue'],
+            'total_expenses' => Money::round($pnl['total_cost_of_sales'] + $pnl['total_operating_expenses'] + $pnl['total_other_expenses']),
+            'gross_profit' => $pnl['gross_profit'],
+            'net_profit' => $pnl['net_profit'],
+            'cash_balance' => $this->cashPosition($to->toDateString())['total'],
+        ];
     }
 
-    private function getAccountBalancesByType(string $type, Carbon $date, ?int $branchId = null): array
+    /**
+     * The comparison period for a P&L: the previous calendar month when a full month is
+     * selected, otherwise the same number of days immediately before.
+     *
+     * @return array{0: string, 1: string}
+     */
+    public function previousPeriod(string $from, string $to): array
     {
-        return Account::where('type', $type)
-            ->with('children')
-            ->get()
-            ->map(function($account) use ($date, $branchId) {
-                return [
-                    'account_name' => $account->name,
-                    'balance' => $account->balance,
-                ];
-            })
-            ->toArray();
+        $start = Carbon::parse($from)->startOfDay();
+        $end = Carbon::parse($to)->startOfDay();
+
+        if ($start->isSameDay($start->copy()->startOfMonth()) && $end->isSameDay($end->copy()->endOfMonth())) {
+            $months = $start->diffInMonths($end->copy()->addDay()) ?: 1;
+            $prevStart = $start->copy()->subMonthsNoOverflow((int) round($months));
+
+            return [$prevStart->toDateString(), $start->copy()->subDay()->toDateString()];
+        }
+
+        $days = (int) $start->diffInDays($end) + 1;
+
+        return [$start->copy()->subDays($days)->toDateString(), $start->copy()->subDay()->toDateString()];
     }
 
-    private function getOpeningCashBalance(Carbon $startDate, ?int $branchId = null): float
+    /** P&L for a period with the previous period alongside. */
+    public function profitAndLossComparison(string $from, string $to, ?int $branchId = null): array
     {
-        return Account::cashAccounts()
-            ->get()
-            ->sum('opening_balance');
+        [$prevFrom, $prevTo] = $this->previousPeriod($from, $to);
+
+        return [
+            'current' => $this->profitAndLoss($from, $to, $branchId),
+            'previous' => $this->profitAndLoss($prevFrom, $prevTo, $branchId),
+            'previous_from' => $prevFrom,
+            'previous_to' => $prevTo,
+        ];
     }
 
-    private function getClosingCashBalance(Carbon $endDate, ?int $branchId = null): float
+    /**
+     * Direct-method cash flow summary: every movement on cash/bank/M-Pesa accounts, classified by
+     * the other side of the journal entry. Transfers between cash accounts net to zero and are left out.
+     */
+    public function cashFlow(string $from, string $to): array
     {
-        return Account::cashAccounts()
-            ->get()
-            ->sum('current_balance');
+        $cashIds = Account::query()->where('is_cash_account', true)->pluck('id')->all();
+        $opening = $this->cashBalance($cashIds, Carbon::parse($from)->subDay()->toDateString());
+        $closing = $this->cashBalance($cashIds, $to);
+
+        $entryIds = DB::table('journal_entry_lines as l')
+            ->join('journal_entries as e', 'e.id', '=', 'l.journal_entry_id')
+            ->whereIn('e.status', [JournalEntry::STATUS_POSTED, JournalEntry::STATUS_REVERSED])
+            ->whereDate('e.entry_date', '>=', $from)
+            ->whereDate('e.entry_date', '<=', $to)
+            ->whereIn('l.account_id', $cashIds ?: [0])
+            ->distinct()
+            ->pluck('l.journal_entry_id');
+
+        $byAccount = [];
+
+        foreach ($entryIds->chunk(500) as $chunk) {
+            $lines = DB::table('journal_entry_lines')->whereIn('journal_entry_id', $chunk->all())->get(['journal_entry_id', 'account_id', 'debit', 'credit']);
+
+            foreach ($lines->groupBy('journal_entry_id') as $entryLines) {
+                $cashNet = $entryLines->whereIn('account_id', $cashIds)->sum(fn ($l) => (float) $l->debit - (float) $l->credit);
+
+                if (Money::round($cashNet) == 0.0) {
+                    continue; // transfer between cash accounts
+                }
+
+                foreach ($entryLines->whereNotIn('account_id', $cashIds) as $line) {
+                    $byAccount[$line->account_id] = ($byAccount[$line->account_id] ?? 0) + (float) $line->credit - (float) $line->debit;
+                }
+            }
+        }
+
+        $sections = ['operating' => [], 'investing' => [], 'financing' => []];
+        $accounts = Account::query()->whereIn('id', array_keys($byAccount))->orderBy('code')->get();
+
+        foreach ($accounts as $account) {
+            $amount = Money::round($byAccount[$account->id]);
+
+            if ($amount == 0.0) {
+                continue;
+            }
+
+            $section = match (true) {
+                $account->subtype === 'fixed_asset' => 'investing',
+                in_array($account->subtype, ['long_term_liability', 'equity'], true), $account->type === 'equity' => 'financing',
+                default => 'operating',
+            };
+
+            $sections[$section][] = ['account_id' => $account->id, 'code' => $account->code, 'name' => $account->name, 'amount' => $amount];
+        }
+
+        $sum = fn (array $rows) => Money::round(array_sum(array_column($rows, 'amount')));
+        $net = Money::round($sum($sections['operating']) + $sum($sections['investing']) + $sum($sections['financing']));
+
+        return [
+            'from' => $from,
+            'to' => $to,
+            'sections' => $sections,
+            'net_operating' => $sum($sections['operating']),
+            'net_investing' => $sum($sections['investing']),
+            'net_financing' => $sum($sections['financing']),
+            'net_change' => $net,
+            'opening_cash' => $opening,
+            'closing_cash' => $closing,
+            'reconciles' => Money::equals($opening + $net, $closing),
+        ];
     }
 
-    // Financial ratio calculations
-    private function calculateCurrentRatio(array $balanceSheet): float
+    /** @param list<int> $accountIds */
+    protected function cashBalance(array $accountIds, string $asOf): float
     {
-        $currentAssets = $this->getCurrentAssets($balanceSheet);
-        $currentLiabilities = $this->getCurrentLiabilities($balanceSheet);
-        
-        return $currentLiabilities > 0 ? $currentAssets / $currentLiabilities : 0;
+        if ($accountIds === []) {
+            return 0.0;
+        }
+
+        $row = DB::table('journal_entry_lines as l')
+            ->join('journal_entries as e', 'e.id', '=', 'l.journal_entry_id')
+            ->whereIn('e.status', [JournalEntry::STATUS_POSTED, JournalEntry::STATUS_REVERSED])
+            ->whereDate('e.entry_date', '<=', $asOf)
+            ->whereIn('l.account_id', $accountIds)
+            ->selectRaw('COALESCE(SUM(l.debit), 0) as debit, COALESCE(SUM(l.credit), 0) as credit')
+            ->first();
+
+        return Money::round((float) $row->debit - (float) $row->credit);
     }
 
-    private function calculateQuickRatio(array $balanceSheet): float
+    /**
+     * Every posted journal line in a period (all accounts or one), for the general ledger export.
+     *
+     * @return list<array<string, mixed>>
+     */
+    public function journalLines(string $from, string $to, ?int $accountId = null): array
     {
-        // Quick ratio = (Current Assets - Inventory) / Current Liabilities
-        $currentAssets = $this->getCurrentAssets($balanceSheet);
-        $inventory = $this->getInventoryValue($balanceSheet);
-        $currentLiabilities = $this->getCurrentLiabilities($balanceSheet);
-        
-        return $currentLiabilities > 0 ? ($currentAssets - $inventory) / $currentLiabilities : 0;
+        return DB::table('journal_entry_lines as l')
+            ->join('journal_entries as e', 'e.id', '=', 'l.journal_entry_id')
+            ->join('accounts as a', 'a.id', '=', 'l.account_id')
+            ->whereIn('e.status', [JournalEntry::STATUS_POSTED, JournalEntry::STATUS_REVERSED])
+            ->whereDate('e.entry_date', '>=', $from)
+            ->whereDate('e.entry_date', '<=', $to)
+            ->when($accountId, fn ($q) => $q->where('l.account_id', $accountId))
+            ->orderBy('e.entry_date')->orderBy('e.id')->orderBy('l.line_no')
+            ->get(['e.entry_date', 'e.number', 'e.reference', 'e.description as entry_description', 'e.status', 'a.code', 'a.name as account_name', 'l.description', 'l.debit', 'l.credit', 'l.party_type', 'l.party_id'])
+            ->map(fn ($r) => [
+                'date' => Carbon::parse($r->entry_date)->toDateString(),
+                'number' => $r->number,
+                'reference' => $r->reference,
+                'account_code' => $r->code,
+                'account_name' => $r->account_name,
+                'description' => $r->description ?: $r->entry_description,
+                'party' => $r->party_type ? "{$r->party_type}#{$r->party_id}" : null,
+                'debit' => (float) $r->debit,
+                'credit' => (float) $r->credit,
+                'status' => $r->status,
+            ])
+            ->all();
     }
 
-    private function calculateDebtToEquity(array $balanceSheet): float
+    /**
+     * Ledger-based aged receivables / payables as at a date. Charges are aged by journal date;
+     * payments and credits are applied to the oldest charges first (FIFO).
+     *
+     * @param 'receivable'|'payable' $kind
+     */
+    public function aging(string $kind, string $asOf): array
     {
-        $totalLiabilities = $balanceSheet['total_liabilities'];
-        $totalEquity = $balanceSheet['total_equity'];
-        
-        return $totalEquity > 0 ? $totalLiabilities / $totalEquity : 0;
+        $receivable = $kind === 'receivable';
+        $keys = $receivable ? ['accounts_receivable', 'customer_deposits'] : ['accounts_payable'];
+        $partyType = $receivable ? 'customer' : 'supplier';
+        $buckets = ['current' => '0-30 days', 'days_31_60' => '31-60 days', 'days_61_90' => '61-90 days', 'over_90' => 'Over 90 days'];
+
+        $lines = DB::table('journal_entry_lines as l')
+            ->join('journal_entries as e', 'e.id', '=', 'l.journal_entry_id')
+            ->join('accounts as a', 'a.id', '=', 'l.account_id')
+            ->whereIn('e.status', [JournalEntry::STATUS_POSTED, JournalEntry::STATUS_REVERSED])
+            ->whereDate('e.entry_date', '<=', $asOf)
+            ->whereIn('a.system_key', $keys)
+            ->orderBy('e.entry_date')->orderBy('e.id')
+            ->get(['l.party_type', 'l.party_id', 'e.entry_date', 'l.debit', 'l.credit']);
+
+        $asOfDate = Carbon::parse($asOf)->startOfDay();
+        $rows = [];
+
+        foreach ($lines->groupBy(fn ($l) => ($l->party_type ?? '') . ':' . ($l->party_id ?? '')) as $key => $partyLines) {
+            $open = [];   // [date, amount] charges still outstanding
+            $credit = 0.0; // unapplied payments / credits
+
+            foreach ($partyLines as $line) {
+                $amount = Money::round($receivable ? (float) $line->debit - (float) $line->credit : (float) $line->credit - (float) $line->debit);
+
+                if ($amount > 0) {
+                    // apply any unapplied credit first
+                    $applied = min($credit, $amount);
+                    $credit = Money::round($credit - $applied);
+                    $amount = Money::round($amount - $applied);
+
+                    if ($amount > 0) {
+                        $open[] = [$line->entry_date, $amount];
+                    }
+
+                    continue;
+                }
+
+                $payment = -$amount;
+
+                while ($payment > 0 && $open !== []) {
+                    $take = min($payment, $open[0][1]);
+                    $open[0][1] = Money::round($open[0][1] - $take);
+                    $payment = Money::round($payment - $take);
+
+                    if ($open[0][1] <= 0) {
+                        array_shift($open);
+                    }
+                }
+
+                $credit = Money::round($credit + $payment);
+            }
+
+            $row = array_fill_keys(array_keys($buckets), 0.0);
+
+            foreach ($open as [$date, $amount]) {
+                $days = (int) Carbon::parse($date)->startOfDay()->diffInDays($asOfDate);
+                $bucket = match (true) {
+                    $days <= 30 => 'current',
+                    $days <= 60 => 'days_31_60',
+                    $days <= 90 => 'days_61_90',
+                    default => 'over_90',
+                };
+                $row[$bucket] = Money::round($row[$bucket] + $amount);
+            }
+
+            $row['unapplied_credit'] = Money::round(-$credit);
+            $row['total'] = Money::round(array_sum($row));
+
+            if ($row['total'] == 0.0 && $row['unapplied_credit'] == 0.0) {
+                continue;
+            }
+
+            [$type, $id] = explode(':', $key);
+            $rows[] = ['party_type' => $type ?: null, 'party_id' => $id !== '' ? (int) $id : null] + $row;
+        }
+
+        $names = $this->partyNames($partyType, array_filter(array_column($rows, 'party_id')));
+
+        foreach ($rows as &$row) {
+            $row['name'] = $row['party_id'] && $row['party_type'] === $partyType
+                ? ($names[$row['party_id']]['name'] ?? "#{$row['party_id']}")
+                : ($row['party_type'] ? ucfirst($row['party_type']) . " #{$row['party_id']}" : 'Unassigned (no party on the ledger line)');
+            $row['code'] = $row['party_type'] === $partyType ? ($names[$row['party_id']]['code'] ?? null) : null;
+        }
+        unset($row);
+
+        usort($rows, fn ($a, $b) => strcasecmp($a['name'], $b['name']));
+
+        $totals = [];
+
+        foreach (array_merge(array_keys($buckets), ['unapplied_credit', 'total']) as $column) {
+            $totals[$column] = Money::round(array_sum(array_column($rows, $column)));
+        }
+
+        $controlBalance = Money::round(Account::query()->whereIn('system_key', $keys)->get()
+            ->sum(fn (Account $a) => $a->isDebitNormal() === $receivable ? $a->balance(null, $asOf) : -$a->balance(null, $asOf)));
+
+        return [
+            'kind' => $kind,
+            'as_of' => $asOf,
+            'buckets' => $buckets,
+            'rows' => $rows,
+            'totals' => $totals,
+            'control_balance' => $controlBalance,
+            'reconciles' => Money::equals($totals['total'], $controlBalance),
+        ];
     }
 
-    private function calculateGrossProfitMargin(array $profitLoss): float
+    /** @return array<int, array{name: string, code: ?string}> */
+    protected function partyNames(string $type, array $ids): array
     {
-        $totalRevenue = $profitLoss['total_revenue'];
-        $grossProfit = $profitLoss['gross_profit'];
-        
-        return $totalRevenue > 0 ? ($grossProfit / $totalRevenue) * 100 : 0;
+        $class = \Illuminate\Database\Eloquent\Relations\Relation::getMorphedModel($type);
+
+        if (! $ids || ! $class || ! class_exists($class)) {
+            return [];
+        }
+
+        $query = $class::query();
+
+        if (method_exists($class, 'bootSoftDeletes')) {
+            $query->withTrashed();
+        }
+
+        return $query->whereIn('id', $ids)->get(['id', 'name', 'code'])
+            ->mapWithKeys(fn ($p) => [$p->id => ['name' => $p->name, 'code' => $p->code]])
+            ->all();
     }
 
-    private function calculateNetProfitMargin(array $profitLoss): float
+    /** First day of the financial year containing $date (configurable start month). */
+    public function financialYearStart(?Carbon $date = null): Carbon
     {
-        $totalRevenue = $profitLoss['total_revenue'];
-        $netProfit = $profitLoss['net_profit'];
-        
-        return $totalRevenue > 0 ? ($netProfit / $totalRevenue) * 100 : 0;
-    }
+        $date ??= now();
+        $startMonth = (int) $this->settings->get('finance.fiscal_year_start_month', 1);
+        $start = $date->copy()->month($startMonth)->startOfMonth();
 
-    private function calculateReturnOnAssets(array $profitLoss, array $balanceSheet): float
-    {
-        $netProfit = $profitLoss['net_profit'];
-        $totalAssets = $balanceSheet['total_assets'];
-        
-        return $totalAssets > 0 ? ($netProfit / $totalAssets) * 100 : 0;
-    }
-
-    private function calculateReturnOnEquity(array $profitLoss, array $balanceSheet): float
-    {
-        $netProfit = $profitLoss['net_profit'];
-        $totalEquity = $balanceSheet['total_equity'];
-        
-        return $totalEquity > 0 ? ($netProfit / $totalEquity) * 100 : 0;
-    }
-
-    private function getCurrentAssets(array $balanceSheet): float
-    {
-        // Extract current assets from balance sheet
-        return $balanceSheet['total_assets']; // Simplified - should filter for current assets only
-    }
-
-    private function getCurrentLiabilities(array $balanceSheet): float
-    {
-        // Extract current liabilities from balance sheet
-        return $balanceSheet['total_liabilities']; // Simplified - should filter for current liabilities only
-    }
-
-    private function getInventoryValue(array $balanceSheet): float
-    {
-        // Extract inventory value from balance sheet
-        return 0; // Simplified - should get actual inventory value
+        return $start->gt($date) ? $start->subYear() : $start;
     }
 }

@@ -2,179 +2,94 @@
 
 namespace Modules\CRM\Models;
 
+use App\Models\User;
 use Illuminate\Database\Eloquent\Model;
-use Illuminate\Database\Eloquent\SoftDeletes;
-use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Database\Eloquent\Relations\HasMany;
+use Illuminate\Support\Facades\DB;
+use Modules\Core\Services\DocumentNumber;
 
 class Lead extends Model
 {
-    use HasFactory, SoftDeletes;
+    public const SOURCES = [
+        'walk_in' => 'Walk-in',
+        'referral' => 'Referral',
+        'website' => 'Website',
+        'phone' => 'Phone call',
+        'social_media' => 'Social media',
+        'event' => 'Event / exhibition',
+        'other' => 'Other',
+    ];
+
+    public const STATUSES = [
+        'new' => 'New',
+        'contacted' => 'Contacted',
+        'qualified' => 'Qualified',
+        'proposal' => 'Proposal sent',
+        'won' => 'Won',
+        'lost' => 'Lost',
+    ];
 
     protected $fillable = [
-        'lead_number',
-        'first_name',
-        'last_name',
-        'company_name',
-        'email',
-        'phone',
-        'mobile',
-        'address',
-        'city',
-        'source',
-        'status',
-        'estimated_value',
-        'follow_up_date',
-        'notes',
-        'requirements',
-        'customer_id',
-        'assigned_to',
-        'created_by',
-        'tenant_id',
+        'number', 'name', 'company_name', 'email', 'phone', 'source', 'status', 'estimated_value',
+        'next_follow_up', 'notes', 'lost_reason', 'customer_id', 'assigned_to', 'created_by', 'converted_at',
     ];
 
     protected $casts = [
         'estimated_value' => 'decimal:2',
-        'follow_up_date' => 'date',
-        'requirements' => 'array',
+        'next_follow_up' => 'date',
+        'converted_at' => 'datetime',
     ];
 
-    protected $hidden = [
-        'created_by',
-        'tenant_id',
-    ];
+    protected static function booted(): void
+    {
+        static::creating(function (Lead $lead) {
+            $lead->number ??= DocumentNumber::code('LEAD');
+            $lead->created_by ??= auth()->id();
+        });
+    }
 
     public function customer(): BelongsTo
     {
         return $this->belongsTo(Customer::class);
     }
 
-    public function assignedTo(): BelongsTo
+    public function assignee(): BelongsTo
     {
-        return $this->belongsTo(\App\Models\User::class, 'assigned_to');
+        return $this->belongsTo(User::class, 'assigned_to');
     }
 
-    public function createdBy(): BelongsTo
+    public function activities(): HasMany
     {
-        return $this->belongsTo(\App\Models\User::class, 'created_by');
+        return $this->hasMany(LeadActivity::class)->latest('occurred_at');
     }
 
-    public function scopeByStatus($query, $status)
+    public function isOpen(): bool
     {
-        return $query->where('status', $status);
+        return ! in_array($this->status, ['won', 'lost'], true);
     }
 
-    public function scopeBySource($query, $source)
+    /** Create (or return the linked) customer for this lead and mark it won. */
+    public function convert(): Customer
     {
-        return $query->where('source', $source);
-    }
+        if ($this->customer_id) {
+            return $this->customer;
+        }
 
-    public function scopeByAssignedTo($query, $userId)
-    {
-        return $query->where('assigned_to', $userId);
-    }
-
-    public function scopeNeedsFollowUp($query)
-    {
-        return $query->where('follow_up_date', '<=', now())
-                    ->whereIn('status', ['new', 'contacted', 'qualified']);
-    }
-
-    public function getFullNameAttribute(): string
-    {
-        return trim("{$this->first_name} {$this->last_name}");
-    }
-
-    public function getDisplayNameAttribute(): string
-    {
-        return $this->company_name ?? $this->full_name;
-    }
-
-    public function isNew(): bool
-    {
-        return $this->status === 'new';
-    }
-
-    public function isQualified(): bool
-    {
-        return $this->status === 'qualified';
-    }
-
-    public function isWon(): bool
-    {
-        return $this->status === 'won';
-    }
-
-    public function isLost(): bool
-    {
-        return $this->status === 'lost';
-    }
-
-    public function needsFollowUp(): bool
-    {
-        return $this->follow_up_date && $this->follow_up_date->isPast() && 
-               in_array($this->status, ['new', 'contacted', 'qualified']);
-    }
-
-    public function convertToCustomer(Customer $customer = null): Customer
-    {
-        if (!$customer) {
+        return DB::transaction(function () {
             $customer = Customer::create([
-                'customer_code' => 'CUST-' . $this->id,
-                'company_name' => $this->company_name,
-                'contact_person' => $this->full_name,
+                'type' => $this->company_name ? 'business' : 'individual',
+                'name' => $this->company_name ?: $this->name,
+                'contact_person' => $this->company_name ? $this->name : null,
                 'email' => $this->email,
                 'phone' => $this->phone,
-                'mobile' => $this->mobile,
-                'address' => $this->address,
-                'city' => $this->city,
-                'customer_type' => 'business',
-                'status' => 'active',
                 'assigned_to' => $this->assigned_to,
-                'created_by' => $this->created_by,
-                'tenant_id' => $this->tenant_id,
+                'notes' => $this->notes,
             ]);
-        }
 
-        $this->update([
-            'status' => 'won',
-            'customer_id' => $customer->id,
-        ]);
+            $this->forceFill(['customer_id' => $customer->id, 'status' => 'won', 'converted_at' => now()])->save();
 
-        return $customer;
-    }
-
-    public function calculateLeadScore(): int
-    {
-        $score = 0;
-
-        // Source scoring
-        $sourceScores = [
-            'referral' => 30,
-            'website' => 20,
-            'trade_show' => 25,
-            'social_media' => 15,
-            'cold_call' => 5,
-            'walk_in' => 10,
-            'advertisement' => 10,
-        ];
-
-        $score += $sourceScores[$this->source] ?? 0;
-
-        // Value scoring
-        if ($this->estimated_value) {
-            $score += min(40, $this->estimated_value / 10000);
-        }
-
-        // Status scoring
-        $statusScores = [
-            'qualified' => 20,
-            'proposal_sent' => 15,
-            'negotiation' => 25,
-        ];
-
-        $score += $statusScores[$this->status] ?? 0;
-
-        return min(100, $score);
+            return $customer;
+        });
     }
 }

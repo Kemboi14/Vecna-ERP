@@ -1,28 +1,22 @@
 <?php
 
 use Illuminate\Database\Migrations\Migration;
-use Illuminate\Database\Schema\Blueprint;
-use Illuminate\Support\Facades\Schema;
 
+/**
+ * Superseded. This table belongs to the tenant database and is created by the
+ * Sales / Purchasing module migrations (see config/tenancy.php "migration_paths").
+ * Creating it in the central database was a bug. Kept as a no-op so existing
+ * migration histories stay consistent; this file can be deleted.
+ */
 return new class extends Migration
 {
-    /**
-     * Run the migrations.
-     */
     public function up(): void
     {
-        Schema::table('receipts', function (Blueprint $table) {
-            $table->softDeletes();
-        });
+        //
     }
 
-    /**
-     * Reverse the migrations.
-     */
     public function down(): void
     {
-        Schema::table('receipts', function (Blueprint $table) {
-            $table->dropSoftDeletes();
-        });
+        //
     }
 };

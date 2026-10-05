@@ -2,151 +2,63 @@
 
 namespace Modules\CRM\Models;
 
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\SoftDeletes;
-use Illuminate\Database\Eloquent\Factories\HasFactory;
-use Illuminate\Database\Eloquent\Relations\HasMany;
+use Modules\Core\Services\DocumentNumber;
+use Spatie\Activitylog\LogOptions;
+use Spatie\Activitylog\Traits\LogsActivity;
 
+/**
+ * Supplier master. The amount owed to the supplier is its sub-ledger balance on Accounts Payable.
+ */
 class Supplier extends Model
 {
-    use HasFactory, SoftDeletes;
+    use SoftDeletes, LogsActivity;
 
     protected $fillable = [
-        'supplier_code',
-        'company_name',
-        'contact_person',
-        'email',
-        'phone',
-        'mobile',
-        'address',
-        'city',
-        'postal_code',
-        'country',
-        'supplier_type',
-        'status',
-        'tax_pin',
-        'payment_terms',
-        'credit_limit',
-        'delivery_lead_time_days',
-        'rating',
-        'notes',
-        'certifications',
-        'created_by',
-        'tenant_id',
+        'code', 'name', 'contact_person', 'email', 'phone', 'kra_pin', 'address', 'city', 'country',
+        'payment_terms_days', 'bank_name', 'bank_account_name', 'bank_account_number', 'mpesa_paybill',
+        'mpesa_account', 'is_active', 'notes', 'created_by',
     ];
 
     protected $casts = [
-        'credit_limit' => 'decimal:2',
-        'rating' => 'decimal:1',
-        'certifications' => 'array',
+        'payment_terms_days' => 'integer',
+        'is_active' => 'boolean',
     ];
 
-    protected $hidden = [
-        'created_by',
-        'tenant_id',
-    ];
-
-    public function createdBy()
+    protected static function booted(): void
     {
-        return $this->belongsTo(\App\Models\User::class, 'created_by');
+        static::creating(function (Supplier $supplier) {
+            $supplier->code ??= DocumentNumber::code('SUP');
+            $supplier->created_by ??= auth()->id();
+        });
+
+        static::saving(function (Supplier $supplier) {
+            $supplier->kra_pin = filled($supplier->kra_pin) ? strtoupper(trim($supplier->kra_pin)) : null;
+            $supplier->email = filled($supplier->email) ? strtolower(trim($supplier->email)) : null;
+        });
     }
 
-    public function catalogItems(): HasMany
+    public function bills(): \Illuminate\Database\Eloquent\Relations\HasMany
     {
-        return $this->hasMany(SupplierCatalog::class);
+        return $this->hasMany(\Modules\Purchasing\Models\Bill::class);
     }
 
-    public function purchaseOrders(): HasMany
+    public function scopeActive(Builder $query): Builder
     {
-        return $this->hasMany(PurchaseOrder::class);
+        return $query->where('is_active', true);
     }
 
-    public function scopeActive($query)
+    /** Amount owed to the supplier (positive) or prepaid (negative). */
+    public function balance(?string $asOf = null): float
     {
-        return $query->where('status', 'active');
+        return Customer::partyBalance($this, ['accounts_payable'], $asOf, debitPositive: false);
     }
 
-    public function scopeByType($query, $type)
+    public function getActivitylogOptions(): LogOptions
     {
-        return $query->where('supplier_type', $type);
-    }
-
-    public function scopeByStatus($query, $status)
-    {
-        return $query->where('status', $status);
-    }
-
-    public function scopeByRating($query, $minRating)
-    {
-        return $query->where('rating', '>=', $minRating);
-    }
-
-    public function isActive(): bool
-    {
-        return $this->status === 'active';
-    }
-
-    public function isBlacklisted(): bool
-    {
-        return $this->status === 'blacklisted';
-    }
-
-    public function updateRating(float $newRating): void
-    {
-        $this->update(['rating' => $newRating]);
-    }
-
-    public function calculateSupplierScore(): int
-    {
-        $score = 0;
-
-        // Status scoring
-        switch ($this->status) {
-            case 'active':
-                $score += 40;
-                break;
-            case 'inactive':
-                $score += 20;
-                break;
-            case 'suspended':
-                $score += 5;
-                break;
-        }
-
-        // Rating scoring
-        if ($this->rating) {
-            $score += $this->rating * 10;
-        }
-
-        // Credit limit bonus
-        if ($this->credit_limit > 0) {
-            $score += min(20, $this->credit_limit / 50000);
-        }
-
-        // Certifications bonus
-        if ($this->certifications && count($this->certifications) > 0) {
-            $score += 10;
-        }
-
-        return min(100, $score);
-    }
-
-    public function getAverageDeliveryTime(): int
-    {
-        return $this->purchaseOrders()
-            ->where('status', 'delivered')
-            ->avg(\DB::raw('julianday(actual_delivery_date) - julianday(expected_delivery_date)')) ?? 
-            $this->delivery_lead_time_days;
-    }
-
-    public function getOnTimeDeliveryRate(): float
-    {
-        $deliveredOrders = $this->purchaseOrders()->where('status', 'delivered')->count();
-        $onTimeOrders = $this->purchaseOrders()
-            ->where('status', 'delivered')
-            ->whereRaw('actual_delivery_date <= expected_delivery_date')
-            ->count();
-
-        return $deliveredOrders > 0 ? ($onTimeOrders / $deliveredOrders) * 100 : 0;
+        return LogOptions::defaults()->logOnly(['name', 'kra_pin', 'payment_terms_days', 'bank_account_number', 'mpesa_paybill', 'is_active'])
+            ->logOnlyDirty()->dontSubmitEmptyLogs();
     }
 }

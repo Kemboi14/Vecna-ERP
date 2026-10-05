@@ -2,45 +2,55 @@
 
 namespace Modules\Finance\Models;
 
-use App\Models\User;
-use App\Traits\BranchAware;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
-use Modules\Inventory\Models\Location;
 
+/**
+ * A bank / M-Pesa statement line, matched against the ledger during reconciliation.
+ */
 class Transaction extends Model
 {
-    use BranchAware;
+    public const STATUS_UNRECONCILED = 'unreconciled';
+    public const STATUS_RECONCILED = 'reconciled';
+    public const STATUS_IGNORED = 'ignored';
+
+    protected $attributes = ['status' => self::STATUS_UNRECONCILED, 'source' => 'manual', 'money_in' => 0, 'money_out' => 0];
 
     protected $fillable = [
-        'type',
-        'amount',
-        'location_id',
-        'branch_id',
-        'reference_type',
-        'reference_id',
-        'description',
-        'user_id',
-        'transaction_date',
+        'account_id', 'transaction_date', 'description', 'reference', 'money_in', 'money_out',
+        'running_balance', 'journal_entry_line_id', 'status', 'reconciled_at', 'reconciled_by', 'source',
     ];
 
     protected $casts = [
-        'amount' => 'decimal:2',
         'transaction_date' => 'date',
+        'reconciled_at' => 'datetime',
+        'money_in' => 'decimal:2',
+        'money_out' => 'decimal:2',
+        'running_balance' => 'decimal:2',
     ];
 
-    public function location(): BelongsTo
+    public function account(): BelongsTo
     {
-        return $this->belongsTo(Location::class);
+        return $this->belongsTo(Account::class);
     }
 
-    public function user(): BelongsTo
+    public function journalEntryLine(): BelongsTo
     {
-        return $this->belongsTo(User::class);
+        return $this->belongsTo(JournalEntryLine::class);
     }
 
-    public function reference()
+    public function reconciler(): BelongsTo
     {
-        return $this->morphTo();
+        return $this->belongsTo(\App\Models\User::class, 'reconciled_by');
+    }
+
+    public function scopeUnreconciled(\Illuminate\Database\Eloquent\Builder $query): \Illuminate\Database\Eloquent\Builder
+    {
+        return $query->where('status', self::STATUS_UNRECONCILED);
+    }
+
+    public function amount(): float
+    {
+        return round((float) $this->money_in - (float) $this->money_out, 2);
     }
 }

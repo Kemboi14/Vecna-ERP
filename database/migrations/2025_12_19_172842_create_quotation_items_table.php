@@ -1,34 +1,22 @@
 <?php
 
 use Illuminate\Database\Migrations\Migration;
-use Illuminate\Database\Schema\Blueprint;
-use Illuminate\Support\Facades\Schema;
 
+/**
+ * Superseded. This table belongs to the tenant database and is created by the
+ * Sales / Purchasing module migrations (see config/tenancy.php "migration_paths").
+ * Creating it in the central database was a bug. Kept as a no-op so existing
+ * migration histories stay consistent; this file can be deleted.
+ */
 return new class extends Migration
 {
-    /**
-     * Run the migrations.
-     */
     public function up(): void
     {
-        Schema::create('quotation_items', function (Blueprint $table) {
-            $table->id();
-            $table->foreignId('quotation_id')->constrained()->cascadeOnDelete();
-            $table->foreignId('product_id')->constrained()->cascadeOnDelete();
-            $table->text('description')->nullable();
-            $table->decimal('quantity', 15, 2);
-            $table->decimal('unit_price', 15, 2);
-            $table->decimal('discount', 5, 2)->default(0);
-            $table->decimal('tax_rate', 5, 2)->default(0);
-            $table->timestamps();
-        });
+        //
     }
 
-    /**
-     * Reverse the migrations.
-     */
     public function down(): void
     {
-        Schema::dropIfExists('quotation_items');
+        //
     }
 };

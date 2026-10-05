@@ -1,41 +1,22 @@
 <?php
 
 use Illuminate\Database\Migrations\Migration;
-use Illuminate\Database\Schema\Blueprint;
-use Illuminate\Support\Facades\Schema;
 
+/**
+ * Superseded. This table belongs to the tenant database and is created by the
+ * Sales / Purchasing module migrations (see config/tenancy.php "migration_paths").
+ * Creating it in the central database was a bug. Kept as a no-op so existing
+ * migration histories stay consistent; this file can be deleted.
+ */
 return new class extends Migration
 {
-    /**
-     * Run the migrations.
-     */
     public function up(): void
     {
-        Schema::create('bills', function (Blueprint $table) {
-            $table->id();
-            $table->string('number')->unique();
-            $table->foreignId('purchase_order_id')->nullable()->constrained()->nullOnDelete();
-            $table->foreignId('goods_received_id')->nullable()->constrained()->nullOnDelete();
-            $table->string('supplier_name');
-            $table->string('supplier_email')->nullable();
-            $table->string('supplier_phone')->nullable();
-            $table->text('billing_address')->nullable();
-            $table->enum('status', ['draft', 'sent', 'paid'])->default('draft');
-            $table->date('issued_at');
-            $table->date('due_at');
-            $table->date('paid_at')->nullable();
-            $table->text('notes')->nullable();
-            $table->json('metadata')->nullable();
-            $table->softDeletes();
-            $table->timestamps();
-        });
+        //
     }
 
-    /**
-     * Reverse the migrations.
-     */
     public function down(): void
     {
-        Schema::dropIfExists('bills');
+        //
     }
 };

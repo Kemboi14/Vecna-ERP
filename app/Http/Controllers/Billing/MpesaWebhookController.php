@@ -2,63 +2,67 @@
 
 namespace App\Http\Controllers\Billing;
 
+use App\Http\Controllers\Controller;
+use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Log;
-use Modules\Core\Models\Tenant;
-use Symfony\Component\HttpFoundation\Response;
+use Modules\Core\Models\SubscriptionPayment;
+use Modules\Core\Payments\Daraja;
+use Modules\Core\Services\SubscriptionService;
 
-class MpesaWebhookController
+/**
+ * Daraja STK Push callback for Vecna subscription payments.
+ *
+ * The callback URL embeds a secret (vecna.billing.mpesa_callback_secret) because Daraja
+ * does not sign callbacks. Payments are matched by CheckoutRequestID and processed once.
+ */
+class MpesaWebhookController extends Controller
 {
-    public function __invoke(Request $request): Response
+    public function __invoke(Request $request, string $secret, SubscriptionService $subscriptions): JsonResponse
     {
-        $payload = $request->all();
+        $expected = (string) config('vecna.billing.mpesa_callback_secret');
 
-        Log::info('M-Pesa webhook received', [
-            'payload' => $payload,
-            'raw' => $request->getContent(),
-        ]);
+        if ($expected === '' || ! hash_equals($expected, $secret)) {
+            Log::warning('Rejected M-Pesa billing callback with an invalid secret.', ['ip' => $request->ip()]);
 
-        // Minimal validation: ensure required keys exist
-        if (! isset($payload['ResultCode'], $payload['TransactionID'], $payload['MerchantRequestID'])) {
-            Log::warning('M-Pesa webhook missing required fields', ['payload' => $payload]);
-            return response()->json(['ResultCode' => 1, 'ResultDesc' => 'Invalid payload'], 400);
+            return response()->json(['ResultCode' => 1, 'ResultDesc' => 'Rejected'], 403);
         }
 
-        $resultCode = (int) $payload['ResultCode'];
-        $transactionId = $payload['TransactionID'];
+        $callback = $request->input('Body.stkCallback');
 
-        // Simple convention: map MerchantRequestID to tenant.id for demo purposes
-        // In production, you’d store the mapping during STK push initiation
-        $tenantId = $payload['MerchantRequestID'] ?? null;
-        $tenant = $tenantId ? Tenant::find($tenantId) : null;
-
-        if (! $tenant) {
-            Log::warning('Tenant not found for M-Pesa webhook', ['tenant_id' => $tenantId]);
-            return response()->json(['ResultCode' => 1, 'ResultDesc' => 'Tenant not found'], 404);
+        if (! is_array($callback) || empty($callback['CheckoutRequestID'])) {
+            return response()->json(['ResultCode' => 1, 'ResultDesc' => 'Invalid payload'], 422);
         }
+
+        $payment = SubscriptionPayment::query()
+            ->where('provider', 'mpesa')
+            ->where('reference', $callback['CheckoutRequestID'])
+            ->first();
+
+        if (! $payment) {
+            Log::warning('M-Pesa billing callback for an unknown checkout request.', ['checkout' => $callback['CheckoutRequestID']]);
+
+            // Acknowledge so Safaricom stops retrying; nothing to apply.
+            return response()->json(['ResultCode' => 0, 'ResultDesc' => 'Accepted']);
+        }
+
+        $resultCode = (int) ($callback['ResultCode'] ?? 1);
+        $meta = Daraja::callbackMetadata($callback['CallbackMetadata']['Item'] ?? []);
+        $raw = ['callback' => $callback];
 
         if ($resultCode === 0) {
-            // Payment succeeded
-            $tenant->update([
-                'subscription_status' => 'active',
-                'grace_ends_at' => null,
-                'suspended_at' => null,
-            ]);
-            Log::info('Tenant subscription activated via M-Pesa webhook', [
-                'tenant_id' => $tenant->id,
-                'transaction_id' => $transactionId,
-            ]);
+            $paid = (float) ($meta['Amount'] ?? 0);
+
+            if ($paid + 0.009 < (float) $payment->amount) {
+                $subscriptions->paymentFailed($payment, "Paid KES {$paid}, expected KES {$payment->amount}.", ['payload' => $raw]);
+            } else {
+                $subscriptions->paymentSucceeded($payment, [
+                    'receipt_number' => $meta['MpesaReceiptNumber'] ?? null,
+                    'payload' => $raw,
+                ]);
+            }
         } else {
-            // Payment failed
-            $tenant->update([
-                'subscription_status' => 'past_due',
-                'grace_ends_at' => now()->addDays(7),
-            ]);
-            Log::warning('Tenant subscription marked past_due via M-Pesa webhook', [
-                'tenant_id' => $tenant->id,
-                'transaction_id' => $transactionId,
-                'result_code' => $resultCode,
-            ]);
+            $subscriptions->paymentFailed($payment, (string) ($callback['ResultDesc'] ?? 'Payment was not completed.'), ['payload' => $raw]);
         }
 
         return response()->json(['ResultCode' => 0, 'ResultDesc' => 'Accepted']);

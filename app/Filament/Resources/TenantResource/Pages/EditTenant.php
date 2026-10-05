@@ -3,17 +3,15 @@
 namespace App\Filament\Resources\TenantResource\Pages;
 
 use App\Filament\Resources\TenantResource;
-use Filament\Actions;
 use Filament\Resources\Pages\EditRecord;
 
+/** Deleting a workspace is only possible from the list, with a typed confirmation. */
 class EditTenant extends EditRecord
 {
     protected static string $resource = TenantResource::class;
 
-    protected function getHeaderActions(): array
+    protected function getRedirectUrl(): string
     {
-        return [
-            Actions\DeleteAction::make(),
-        ];
+        return static::getResource()::getUrl('index');
     }
 }

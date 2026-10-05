@@ -2,91 +2,101 @@
 
 namespace App\Http\Controllers\Billing;
 
+use App\Http\Controllers\Controller;
 use Illuminate\Http\Request;
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Log;
-use Symfony\Component\HttpFoundation\Response;
-use Stripe\Webhook;
-use Stripe\Exception\SignatureVerificationException;
+use Modules\Core\Models\SubscriptionPayment;
 use Modules\Core\Models\Tenant;
+use Modules\Core\Services\SubscriptionService;
+use Stripe\Exception\SignatureVerificationException;
+use Stripe\Webhook;
+use Symfony\Component\HttpFoundation\Response;
 
-class StripeWebhookController
+/**
+ * Stripe webhooks for card subscriptions. Every event is signature-verified.
+ */
+class StripeWebhookController extends Controller
 {
-    public function __invoke(Request $request): Response
+    public function __invoke(Request $request, SubscriptionService $subscriptions): Response
     {
-        $payload = $request->getContent();
-        $signature = $request->header('Stripe-Signature');
-        $secret = config('services.stripe.webhook_secret');
+        $secret = (string) config('services.stripe.webhook_secret');
 
-        if (! $secret) {
-            Log::warning('Stripe webhook received but STRIPE_WEBHOOK_SECRET is not set.', [
-                'payload' => $payload,
-            ]);
-            return response()->json(['error' => 'Webhook secret not configured'], 500);
+        if ($secret === '') {
+            return response('Stripe webhooks are not configured.', 503);
         }
 
         try {
-            $event = Webhook::constructEvent($payload, $signature, $secret);
-        } catch (SignatureVerificationException $e) {
-            Log::warning('Stripe webhook signature verification failed.', [
-                'error' => $e->getMessage(),
-            ]);
-            return response()->json(['error' => 'Invalid signature'], 403);
+            $event = Webhook::constructEvent($request->getContent(), (string) $request->header('Stripe-Signature'), $secret);
+        } catch (SignatureVerificationException|\UnexpectedValueException) {
+            return response('Invalid signature.', 400);
         }
 
-        Log::info('Stripe webhook verified', [
-            'type' => $event->type,
-            'id' => $event->id,
-        ]);
+        $object = $event->data->object;
 
-        $this->handleEvent($event);
+        match ($event->type) {
+            'checkout.session.completed' => $this->checkoutCompleted($object, $subscriptions),
+            'invoice.paid' => $this->invoicePaid($object, $subscriptions),
+            'invoice.payment_failed' => $this->tenantForCustomer($object->customer ?? null)?->markPastDue(),
+            'customer.subscription.deleted' => $this->tenantForCustomer($object->customer ?? null)?->cancel(),
+            default => null,
+        };
 
-        return response()->noContent();
+        return response('ok');
     }
 
-    protected function handleEvent(\Stripe\Event $event): void
+    protected function checkoutCompleted(object $session, SubscriptionService $subscriptions): void
     {
-        switch ($event->type) {
-            case 'invoice.payment_succeeded':
-                $customer = $event->data->object->customer;
-                $this->updateTenantByStripeCustomer($customer, 'active');
-                break;
+        $payment = SubscriptionPayment::query()->where('provider', 'stripe')->where('reference', $session->id)->first();
 
-            case 'invoice.payment_failed':
-                $customer = $event->data->object->customer;
-                $this->updateTenantByStripeCustomer($customer, 'past_due', now()->addDays(7));
-                break;
+        if (! $payment) {
+            Log::warning('Stripe checkout completed for an unknown session.', ['session' => $session->id]);
 
-            case 'customer.subscription.deleted':
-                $customer = $event->data->object->customer;
-                $this->updateTenantByStripeCustomer($customer, 'canceled');
-                break;
-
-            default:
-                Log::debug('Unhandled Stripe webhook event', ['type' => $event->type]);
-        }
-    }
-
-    protected function updateTenantByStripeCustomer(string $customerId, string $status, ?\Carbon\Carbon $graceEndsAt = null): void
-    {
-        // For now, we map Stripe customer_id to tenant via a simple convention:
-        // tenant.id = customer_id (or you can store stripe_customer_id on tenant later)
-        $tenant = Tenant::find($customerId);
-
-        if (! $tenant) {
-            Log::warning('Tenant not found for Stripe customer', ['customer_id' => $customerId]);
             return;
         }
 
-        $tenant->update([
-            'subscription_status' => $status,
-            'grace_ends_at' => $graceEndsAt,
-            'suspended_at' => $status === 'suspended' ? now() : null,
-        ]);
+        $payment->tenant?->forceFill(['billing_provider_subscription_id' => $session->subscription ?? null])->save();
 
-        Log::info('Tenant subscription updated via Stripe webhook', [
-            'tenant_id' => $tenant->id,
-            'status' => $status,
-            'grace_ends_at' => $graceEndsAt,
-        ]);
+        if (($session->payment_status ?? null) === 'paid') {
+            $subscriptions->paymentSucceeded($payment, [
+                'receipt_number' => $session->invoice ?? null,
+                'period_start' => now()->toDateString(),
+                'period_end' => now()->addMonth()->toDateString(),
+            ]);
+        }
+    }
+
+    /** Renewals: each paid invoice extends the subscription to the invoiced period end. */
+    protected function invoicePaid(object $invoice, SubscriptionService $subscriptions): void
+    {
+        $tenant = $this->tenantForCustomer($invoice->customer ?? null);
+
+        if (! $tenant || ($invoice->billing_reason ?? null) === 'subscription_create') {
+            return; // The first invoice is handled by checkout.session.completed.
+        }
+
+        $line = $invoice->lines->data[0] ?? null;
+
+        $payment = SubscriptionPayment::query()->firstOrCreate(
+            ['provider' => 'stripe', 'reference' => $invoice->id],
+            [
+                'tenant_id' => $tenant->id,
+                'plan_id' => $tenant->plan_id,
+                'amount' => round(((int) ($invoice->amount_paid ?? 0)) / 100, 2),
+                'currency' => strtoupper((string) ($invoice->currency ?? 'kes')),
+                'status' => SubscriptionPayment::STATUS_PENDING,
+                'period_start' => $line ? Carbon::createFromTimestamp($line->period->start)->toDateString() : now()->toDateString(),
+                'period_end' => $line ? Carbon::createFromTimestamp($line->period->end)->toDateString() : now()->addMonth()->toDateString(),
+            ],
+        );
+
+        $subscriptions->paymentSucceeded($payment, ['receipt_number' => $invoice->number ?? $invoice->id]);
+    }
+
+    protected function tenantForCustomer(?string $customerId): ?Tenant
+    {
+        return $customerId
+            ? Tenant::query()->where('billing_provider_customer_id', $customerId)->first()
+            : null;
     }
 }

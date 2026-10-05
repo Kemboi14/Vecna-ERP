@@ -3,7 +3,6 @@
 namespace Modules\Inventory\Filament\Resources\UnitResource\Pages;
 
 use Modules\Inventory\Filament\Resources\UnitResource;
-use Filament\Actions;
 use Filament\Resources\Pages\ListRecords;
 
 class ListUnits extends ListRecords
@@ -13,7 +12,7 @@ class ListUnits extends ListRecords
     protected function getHeaderActions(): array
     {
         return [
-            Actions\CreateAction::make(),
+            \Filament\Actions\CreateAction::make(),
         ];
     }
 }

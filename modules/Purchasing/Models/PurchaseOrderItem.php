@@ -4,24 +4,39 @@ namespace Modules\Purchasing\Models;
 
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Database\Eloquent\Relations\HasMany;
+use Modules\Inventory\Models\Product;
 
+/**
+ * Purchase order line. unit_cost excludes VAT; net_amount is after the line discount.
+ */
 class PurchaseOrderItem extends Model
 {
+    protected $attributes = [
+        'line_no' => 1,
+        'quantity_received' => 0,
+        'quantity_billed' => 0,
+        'discount_percent' => 0,
+        'tax_category' => 'standard',
+        'net_amount' => 0,
+        'vat_amount' => 0,
+        'total_amount' => 0,
+    ];
+
     protected $fillable = [
-        'purchase_order_id',
-        'product_id',
-        'description',
-        'quantity',
-        'unit_price',
-        'discount',
-        'tax_rate',
+        'purchase_order_id', 'line_no', 'product_id', 'description', 'quantity', 'unit_cost',
+        'discount_percent', 'tax_category', 'net_amount', 'vat_amount', 'total_amount',
     ];
 
     protected $casts = [
-        'quantity' => 'decimal:2',
-        'unit_price' => 'decimal:2',
-        'discount' => 'decimal:2',
-        'tax_rate' => 'decimal:2',
+        'quantity' => 'decimal:3',
+        'quantity_received' => 'decimal:3',
+        'quantity_billed' => 'decimal:3',
+        'unit_cost' => 'decimal:4',
+        'discount_percent' => 'decimal:2',
+        'net_amount' => 'decimal:2',
+        'vat_amount' => 'decimal:2',
+        'total_amount' => 'decimal:2',
     ];
 
     public function purchaseOrder(): BelongsTo
@@ -31,26 +46,34 @@ class PurchaseOrderItem extends Model
 
     public function product(): BelongsTo
     {
-        return $this->belongsTo(\Modules\Inventory\Models\Product::class);
+        return $this->belongsTo(Product::class)->withTrashed();
     }
 
-    public function getSubtotalAttribute(): float
+    public function receivedItems(): HasMany
     {
-        return $this->quantity * $this->unit_price;
+        return $this->hasMany(GoodsReceivedItem::class);
     }
 
-    public function getDiscountAmountAttribute(): float
+    public function isStockItem(): bool
     {
-        return $this->subtotal * ($this->discount / 100);
+        return (bool) $this->product?->isStockItem();
     }
 
-    public function getTaxAmountAttribute(): float
+    /** Net unit cost after the line discount (what stock is received at). */
+    public function effectiveUnitCost(): float
     {
-        return ($this->subtotal - $this->discount_amount) * ($this->tax_rate / 100);
+        $qty = (float) $this->quantity;
+
+        return $qty > 0 ? round((float) $this->net_amount / $qty, 4) : (float) $this->unit_cost;
     }
 
-    public function getTotalAttribute(): float
+    public function outstandingToReceive(): float
     {
-        return $this->subtotal - $this->discount_amount + $this->tax_amount;
+        return max(0.0, round((float) $this->quantity - (float) $this->quantity_received, 3));
+    }
+
+    public function outstandingToBill(): float
+    {
+        return max(0.0, round((float) $this->quantity - (float) $this->quantity_billed, 3));
     }
 }

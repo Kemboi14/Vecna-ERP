@@ -3,41 +3,29 @@
 namespace App\Filament\Resources\TenantResource\Pages;
 
 use App\Filament\Resources\TenantResource;
-use Filament\Actions;
 use Filament\Resources\Pages\CreateRecord;
-use Illuminate\Support\Facades\Hash;
+use Illuminate\Database\Eloquent\Model;
+use Modules\Core\Services\TenantProvisioner;
 
 class CreateTenant extends CreateRecord
 {
     protected static string $resource = TenantResource::class;
 
-    protected function handleRecordCreation(array $data): \Illuminate\Database\Eloquent\Model
+    protected function handleRecordCreation(array $data): Model
     {
-        $domain = $data['domain'];
-        $ownerName = $data['owner_name'];
-        $ownerEmail = $data['owner_email'];
-        $ownerPassword = $data['owner_password'];
+        return app(TenantProvisioner::class)->provision([
+            'name' => $data['name'],
+            'slug' => $data['id'] ?? null,
+            'plan_id' => $data['plan_id'],
+            'owner_name' => $data['owner_name'],
+            'owner_email' => $data['owner_email'],
+            'owner_password' => $data['owner_password'],
+            'phone' => $data['phone'] ?? null,
+        ]);
+    }
 
-        unset($data['domain']);
-        unset($data['owner_name'], $data['owner_email'], $data['owner_password']);
-
-        $tenant = static::getModel()::create($data);
-
-        $tenant->createDomain(['domain' => $domain]);
-
-        tenancy()->initialize($tenant);
-        try {
-            $user = \App\Models\User::create([
-                'name' => $ownerName,
-                'email' => $ownerEmail,
-                'password' => Hash::make($ownerPassword),
-            ]);
-
-            $user->assignRole('Tenant Owner');
-        } finally {
-            tenancy()->end();
-        }
-
-        return $tenant;
+    protected function getRedirectUrl(): string
+    {
+        return static::getResource()::getUrl('index');
     }
 }

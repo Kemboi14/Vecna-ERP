@@ -2,60 +2,73 @@
 
 namespace Modules\HR\Models;
 
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
-use Illuminate\Database\Eloquent\SoftDeletes;
-use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 
 class LeaveType extends Model
 {
-    use HasFactory, SoftDeletes;
+    public const BASIS_WORKING = 'working';
+    public const BASIS_CALENDAR = 'calendar';
+
+    public const BASES = [
+        self::BASIS_WORKING => 'Working days (excl. weekends and public holidays)',
+        self::BASIS_CALENDAR => 'Calendar days',
+    ];
 
     protected $fillable = [
-        'name',
-        'code',
-        'description',
-        'days_allowed_per_year',
-        'is_paid',
-        'requires_approval',
-        'is_active',
-        'created_by',
-        'tenant_id',
+        'code', 'name', 'days_per_year', 'basis', 'is_paid', 'accrues_monthly', 'monthly_accrual',
+        'allow_carry_forward', 'gender', 'description', 'is_active',
+    ];
+
+    protected $attributes = [
+        'basis' => self::BASIS_WORKING,
+        'is_paid' => true,
+        'accrues_monthly' => false,
+        'allow_carry_forward' => false,
+        'is_active' => true,
+        'days_per_year' => 0,
     ];
 
     protected $casts = [
+        'days_per_year' => 'decimal:2',
+        'monthly_accrual' => 'decimal:2',
         'is_paid' => 'boolean',
-        'requires_approval' => 'boolean',
+        'accrues_monthly' => 'boolean',
+        'allow_carry_forward' => 'boolean',
         'is_active' => 'boolean',
     ];
 
-    protected $hidden = [
-        'created_by',
-        'tenant_id',
-    ];
+    protected static function booted(): void
+    {
+        static::saving(function (LeaveType $type) {
+            $type->code = strtolower(trim((string) $type->code));
+        });
 
-    public function leaveRequests(): HasMany
+        static::deleting(function (LeaveType $type) {
+            if ($type->requests()->exists()) {
+                throw new \Modules\HR\Exceptions\HRException('This leave type has requests on record. Deactivate it instead.');
+            }
+        });
+    }
+
+    public function requests(): HasMany
     {
         return $this->hasMany(LeaveRequest::class);
     }
 
-    public function scopeActive($query)
+    public function balances(): HasMany
+    {
+        return $this->hasMany(LeaveBalance::class);
+    }
+
+    public function scopeActive(Builder $query): Builder
     {
         return $query->where('is_active', true);
     }
 
-    public function scopeByCode($query, $code)
+    public function countsWorkingDays(): bool
     {
-        return $query->where('code', $code);
-    }
-
-    public function scopePaid($query)
-    {
-        return $query->where('is_paid', true);
-    }
-
-    public function scopeUnpaid($query)
-    {
-        return $query->where('is_paid', false);
+        return $this->basis !== self::BASIS_CALENDAR;
     }
 }
