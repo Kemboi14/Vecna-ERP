@@ -3,6 +3,8 @@
 namespace Database\Seeders;
 
 use Illuminate\Database\Seeder;
+use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Str;
 use Modules\Core\Models\Tenant;
 use App\Models\User;
 use Modules\Inventory\Models\Category;
@@ -15,37 +17,51 @@ class DemoTenantSeeder extends Seeder
 {
     public function run(): void
     {
-        // Create demo tenant
-        $tenant = Tenant::create([
-            'id' => 'demo',
-            'name' => 'Demo Business Ltd',
-            'plan_id' => 2, // Pro plan
-            'is_active' => true,
-            'subscription_status' => 'active',
-            'data' => [
-                'email' => 'owner@demo.test',
-                'phone' => '+254 700 000000',
-                'address' => '123 Demo Street, Nairobi, Kenya',
-            ],
-        ]);
+        // --- Demo tenant (central) --------------------------------------
+        // Creating a Tenant provisions a tenant database via the
+        // TenantCreated job pipeline (CreateDatabase -> MigrateDatabase ->
+        // SeedDatabase). Guard so re-running the seeder is idempotent.
+        $tenant = Tenant::find('demo');
 
-        // Create domain for tenant
-        $tenant->domains()->create(['domain' => 'demo.vecna.test']);
+        if (! $tenant) {
+            $tenant = Tenant::create([
+                'id' => 'demo',
+                'name' => 'Demo Business Ltd',
+                'plan_id' => 2, // Pro plan
+                'is_active' => true,
+                'subscription_status' => 'active',
+                'data' => [
+                    'email' => 'owner@demo.test',
+                    'phone' => '+254 700 000000',
+                    'address' => '123 Demo Street, Nairobi, Kenya',
+                ],
+            ]);
 
-        // Create tenant owner
-        $user = User::create([
-            'name' => 'Demo Owner',
-            'email' => 'owner@demo.test',
-            'password' => bcrypt('password'),
-        ]);
+            $tenant->domains()->firstOrCreate(['domain' => 'demo.vecna.test']);
+        }
 
-        // Assign owner role
-        $user->assignRole('tenant-owner');
+        // --- Tenant owner login (central users table) -------------------
+        $owner = User::updateOrCreate(
+            ['email' => 'owner@demo.test'],
+            [
+                'name' => 'Demo Owner',
+                'password' => Hash::make('password'),
+            ]
+        );
 
-        // Switch to tenant context
-        tenancy()->initialize($tenant);
+        if (! $owner->hasRole('tenant-owner')) {
+            $owner->assignRole('tenant-owner');
+        }
 
-        // Create inventory categories
+        // --- Demo business data (central) -------------------------------
+        // Seeded in the central database because the tenant app panel runs
+        // with tenancy middleware disabled for local/demo use, so it reads
+        // from the central connection. Idempotent via firstOrCreate.
+        $this->seedInventory();
+    }
+
+    private function seedInventory(): void
+    {
         $categories = [
             ['name' => 'Electronics', 'description' => 'Electronic devices and accessories'],
             ['name' => 'Food & Beverages', 'description' => 'Food items and drinks'],
@@ -54,41 +70,47 @@ class DemoTenantSeeder extends Seeder
         ];
 
         foreach ($categories as $category) {
-            Category::create($category);
+            Category::firstOrCreate(
+                ['name' => $category['name']],
+                $category + ['slug' => Str::slug($category['name'])],
+            );
         }
 
-        // Create units
         $units = [
-            ['name' => 'Pieces', 'code' => 'pcs'],
-            ['name' => 'Kilograms', 'code' => 'kg'],
-            ['name' => 'Liters', 'code' => 'L'],
-            ['name' => 'Boxes', 'code' => 'box'],
+            ['name' => 'Pieces', 'short_name' => 'pcs'],
+            ['name' => 'Kilograms', 'short_name' => 'kg'],
+            ['name' => 'Liters', 'short_name' => 'L'],
+            ['name' => 'Boxes', 'short_name' => 'box'],
         ];
 
         foreach ($units as $unit) {
-            Unit::create($unit);
+            Unit::firstOrCreate(['short_name' => $unit['short_name']], $unit);
         }
 
-        // Create locations
-        $shopLocation = Location::create([
-            'name' => 'Main Shop',
-            'type' => 'shop',
-            'address' => '123 Main Street, Nairobi',
-            'is_active' => true,
-        ]);
+        $shopLocation = Location::firstOrCreate(
+            ['name' => 'Main Shop'],
+            [
+                'slug' => 'main-shop',
+                'type' => 'shop',
+                'address' => '123 Main Street, Nairobi',
+                'is_active' => true,
+            ]
+        );
 
-        $warehouseLocation = Location::create([
-            'name' => 'Warehouse',
-            'type' => 'warehouse',
-            'address' => '456 Industrial Area, Nairobi',
-            'is_active' => true,
-        ]);
+        $warehouseLocation = Location::firstOrCreate(
+            ['name' => 'Warehouse'],
+            [
+                'slug' => 'warehouse',
+                'type' => 'warehouse',
+                'address' => '456 Industrial Area, Nairobi',
+                'is_active' => true,
+            ]
+        );
 
-        // Create demo products
         $electronicsCategory = Category::where('name', 'Electronics')->first();
         $foodCategory = Category::where('name', 'Food & Beverages')->first();
-        $piecesUnit = Unit::where('code', 'pcs')->first();
-        $kgUnit = Unit::where('code', 'kg')->first();
+        $piecesUnit = Unit::where('short_name', 'pcs')->first();
+        $kgUnit = Unit::where('short_name', 'kg')->first();
 
         $products = [
             [
@@ -142,23 +164,15 @@ class DemoTenantSeeder extends Seeder
         ];
 
         foreach ($products as $productData) {
-            $product = Product::create($productData);
+            $productData['slug'] = Str::slug($productData['name']);
+            $product = Product::firstOrCreate(['sku' => $productData['sku']], $productData);
 
-            // Create initial stock
-            Stock::create([
-                'product_id' => $product->id,
-                'location_id' => $shopLocation->id,
-                'quantity' => rand(20, 100),
-            ]);
-
-            Stock::create([
-                'product_id' => $product->id,
-                'location_id' => $warehouseLocation->id,
-                'quantity' => rand(50, 200),
-            ]);
+            foreach ([$shopLocation, $warehouseLocation] as $location) {
+                Stock::firstOrCreate(
+                    ['product_id' => $product->id, 'location_id' => $location->id],
+                    ['quantity' => rand(20, 100)],
+                );
+            }
         }
-
-        // End tenant context
-        tenancy()->end();
     }
 }

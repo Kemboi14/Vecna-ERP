@@ -37,7 +37,7 @@ class AuthenticatedSessionController extends Controller
 
         // Check if user is super admin
         if ($user->hasRole('Super Admin')) {
-            return redirect()->to('http://admin.vecna.test/admin');
+            return redirect()->to('/admin');
         }
 
         // Get user's tenants
@@ -53,11 +53,11 @@ class AuthenticatedSessionController extends Controller
         if ($tenants->count() === 1) {
             $tenant = $tenants->first();
             // For now, redirect to a simple dashboard page
-            return redirect('http://localhost:8002/dashboard');
+            return redirect('/dashboard');
         }
 
         // If user has multiple tenants, show selection page
-        return redirect('http://localhost:8002/select-tenant');
+        return redirect('/select-tenant');
     }
 
     /**

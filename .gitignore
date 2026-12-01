@@ -21,3 +21,7 @@ yarn-error.log
 /.nova
 /.vscode
 /.zed
+
+# Local env backups and generated tenant databases
+.env*.bak
+database/tenant*

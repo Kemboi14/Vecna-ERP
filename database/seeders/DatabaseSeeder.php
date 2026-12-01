@@ -17,6 +17,7 @@ class DatabaseSeeder extends Seeder
         $this->call([
             SubscriptionPlanSeeder::class,
             RolesAndPermissionsSeeder::class,
+            DemoTenantSeeder::class,
         ]);
 
         $user = User::updateOrCreate(

@@ -11,6 +11,10 @@ return new class extends Migration
      */
     public function up(): void
     {
+        if (! Schema::hasTable('purchase_orders')) {
+            return;
+        }
+
         Schema::table('purchase_orders', function (Blueprint $table) {
             $table->softDeletes();
         });
@@ -21,6 +25,10 @@ return new class extends Migration
      */
     public function down(): void
     {
+        if (! Schema::hasTable('purchase_orders')) {
+            return;
+        }
+
         Schema::table('purchase_orders', function (Blueprint $table) {
             $table->dropSoftDeletes();
         });
