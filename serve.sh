@@ -1,19 +1,18 @@
 #!/usr/bin/env bash
 # Vecna ERP local launcher.
-# Your PHP 8.4 lives in the Nix store (not on PATH), so this script finds it
-# and starts the app. Usage:  ./serve.sh
+# PHP comes from the flake dev shell (direnv loads it on cd); without it, this
+# runs the app through `nix develop`. Usage:  ./serve.sh
 set -euo pipefail
 
 cd "$(dirname "$0")"
 
-# Locate the Nix PHP 8.4 build that has the required extensions.
-PHP_BIN_DIR="$(ls -d /nix/store/*php-with-extensions-8.4*/bin 2>/dev/null | head -1 || true)"
-if [ -z "${PHP_BIN_DIR}" ]; then
-  echo "ERROR: could not find a Nix 'php-with-extensions-8.4*' build." >&2
-  echo "Run:  find /nix/store -name php -path '*php-with-extensions-8.4*'" >&2
-  exit 1
+if ! php -r 'exit(PHP_MAJOR_VERSION === 8 && PHP_MINOR_VERSION >= 4 && extension_loaded("intl") ? 0 : 1);' 2>/dev/null; then
+  if [ -n "${IN_NIX_SHELL:-}" ]; then
+    echo "ERROR: the dev shell's PHP is not 8.4+ with intl; check flake.nix" >&2
+    exit 1
+  fi
+  exec nix develop --command "$0" "$@"
 fi
-export PATH="${PHP_BIN_DIR}:${PATH}"
 
 HOST="${HOST:-127.0.0.1}"
 PORT="${PORT:-8000}"
